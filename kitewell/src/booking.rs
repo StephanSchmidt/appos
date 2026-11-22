@@ -280,6 +280,12 @@ macro_rules! answer {
 }
 
 impl Kit for Booking {
+    /// booking-fake/, built by build.rs: what `appos sync` gives apps for
+    /// `appos dev`.
+    fn fake(&self) -> Option<Vec<u8>> {
+        Some(include_bytes!(concat!(env!("OUT_DIR"), "/booking-fake.wasm")).to_vec())
+    }
+
     fn wit(&self) -> Vec<(String, String)> {
         vec![(
             "booking.wit".into(),
@@ -432,12 +438,7 @@ impl Kit for Booking {
 pub(crate) mod tests {
     use super::*;
 
-    pub(crate) const SLOTS: Slots = &[
-        (Slot::Choose, "/packages"),
-        (Slot::Configure, "/workspace/configure"),
-        (Slot::Terms, "/packages/terms"),
-        (Slot::Setup, "/workspace/setup"),
-    ];
+    pub(crate) const SLOTS: Slots = crate::slots::SLOTS;
 
     pub(crate) fn booking() -> Booking {
         Booking::new(Store::open(":memory:").unwrap(), SLOTS)
@@ -563,5 +564,11 @@ pub(crate) mod tests {
             "{}",
             contract["appos.wit"]
         );
+    }
+
+    #[test]
+    fn the_fake_stands_in_for_the_kit() {
+        let kits = appos_shell::kit::Kits::builtin().with(booking()).unwrap();
+        assert_eq!(kits.check_fakes().unwrap(), ["kitewell-booking"]);
     }
 }

@@ -1,0 +1,26 @@
+# The booking kit's fake: kitewell:booking with the real catalog and quote,
+# as a Wasm kit for appos dev (`Booking::fake`). build.rs builds it for
+# wasm32-wasip2.
+[package]
+name = "booking-fake"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["alloc"] }
+getrandom = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+wit-bindgen = "0.63"
+
+[workspace]
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true

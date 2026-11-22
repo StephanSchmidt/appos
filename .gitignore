@@ -118,7 +118,9 @@ appos-data/
 !/kitewell/Cargo.toml
 !/kitewell/README.md
 !/kitewell/policy.csv
+!/kitewell/risk.toml
 !/kitewell/rustfmt.toml
+!/kitewell/build.rs
 !/kitewell/src/**
 !/kitewell/templates/**
 !/kitewell/wit/*.wit

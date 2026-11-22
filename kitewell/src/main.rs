@@ -15,20 +15,12 @@
 mod booking;
 mod catalog;
 mod pages;
+mod slots;
 mod store;
 mod types;
 
-use booking::{Booking, Slots};
-use types::Slot;
-
-/// The slots apps own, at the path of each one's page; review is the
-/// platform's own page, /book/<draft>.
-const SLOTS: Slots = &[
-    (Slot::Choose, "/packages"),
-    (Slot::Configure, "/workspace/configure"),
-    (Slot::Terms, "/packages/terms"),
-    (Slot::Setup, "/workspace/setup"),
-];
+use booking::Booking;
+use slots::SLOTS;
 
 #[tokio::main]
 async fn main() {

@@ -1,0 +1,19 @@
+# How much harm each of Kitewell's grants can do, from 0 to 10 (docs/access.md).
+# Engineering decides, not the apps: kitewell --risk risk.toml. The admin
+# screen scores each app from its grants: packages 36 (Low), workspace 46
+# (Medium).
+
+# Customers' bookings and the people in them.
+booking-read = 3
+# A draft's package or add-ons, at the platform's prices.
+booking-choose = 1
+booking-configure = 1
+# A draft's billing, contract length and payment terms, within the catalog's.
+booking-terms = 2
+# Lets people into a customer's booked workspace.
+booking-setup = 3
+# The platform's own review page, where a customer books.
+booking-book = 3
+# The workspace app's own store.
+kv-read = 1
+kv-write = 2

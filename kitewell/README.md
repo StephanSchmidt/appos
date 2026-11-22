@@ -38,24 +38,29 @@ Rust, Node 24 and zig (for the TypeScript app), and the `appos` binary of this r
     export PATH=$PWD/target/debug:$PATH
     (cd kitewell/packages && appos build)
     (cd kitewell/workspace && npm install && appos build)
-    cd kitewell && kitewell --dev packages workspace
+    cd kitewell && kitewell --dev packages workspace --risk risk.toml
 
 Then open http://127.0.0.1:8080/book. It goes to the sales app's package page. Pressing Enter reloads the apps after a rebuild.
 
 Try the offer codes KW-ACME-2026 and KW-NORDLICHT-2026, and KW-POLAR-2025, which expired. Drafts and bookings are kept in memory, or in a SQLite file given as `KITEWELL_DB`.
 
-In production the platform runs with sign-in and the policy, `--auth auth.toml --policy policy.csv`. Customers book without signing in, so policy.csv gives the booking grants to `anyone`, each one only in the app that needs it.
+In an app's folder, `appos dev` runs the app alone, on the booking kit's fake ([booking-fake/](booking-fake/src/lib.rs)): the platform's own catalog, offers and quote, and a stand-in for the review page at `/kitewell-booking/<draft>`. `appos sync` brings the fake into the app's `fakes/`.
+
+In production the platform runs with sign-in, the policy and the risk levels, `--auth auth.toml --policy policy.csv --risk risk.toml`. Customers book without signing in, so policy.csv gives the booking grants to `anyone`, each one only in the app that needs it.
 
 ## Files
 
     wit/booking.wit       the kit's interface, what apps build against
-    src/main.rs           the platform: the shell, the kit, where each step's page is
+    src/main.rs           the platform: the shell and the kit
+    src/slots.rs          where each step's page is
     src/booking.rs        the kit: its functions and grants
+    booking-fake/         the kit's fake, for appos dev in an app
     src/catalog.rs        plans, prices, offers and the quote
     src/store.rs          drafts, offers, bookings and members in SQLite
     src/pages.rs          the platform's own page at /book, review
     templates/            its templates, and the stylesheet every page shares
     screenshots/          the five steps of a booking
     policy.csv            who may use which grant in which app
+    risk.toml             how much harm each grant can do, for the admin screen
     packages/             the sales team's app, Rust
     workspace/            the product team's app, TypeScript
