@@ -168,6 +168,8 @@ pub struct Link {
 pub const NAV: &str = "nav";
 /// The grant to frame the site: registry::set-layout and frame::current.
 pub const LAYOUT: &str = "layout";
+/// The grant to be the site's home page: / shows the app's own page at /.
+pub const HOME: &str = "home";
 
 /// A region's name: lowercase letters, digits and "-", up to 32.
 fn valid_region(region: &str) -> wasmtime::Result<()> {
@@ -358,6 +360,11 @@ pub struct LoadedApp {
 }
 
 impl LoadedApp {
+    /// Whether it is the site's home page: an app with the grant home.
+    pub fn is_home(&self) -> bool {
+        self.kit.is_none() && self.manifest.grants(HOME)
+    }
+
     /// Whether it is a Wasm kit.
     pub fn is_kit(&self) -> bool {
         self.kit.is_some()
@@ -531,6 +538,13 @@ pub async fn load(engine: &Engine, db: Db, kits: &Kits, app: &Checked, data: &Pa
         (Some(_), false) => bail!("registry::set-layout needs the grant {LAYOUT} (add it to [capabilities] grant in {})", manifest.file()),
         (None, true) => bail!("holds the grant {LAYOUT}, but init called no registry::set-layout"),
         _ => {}
+    }
+    if manifest.grants(HOME) {
+        anyhow::ensure!(kit.is_none(), "a kit can't be the home page: the grant {HOME} is for an app");
+        anyhow::ensure!(
+            routes.iter().any(|r| r.method == "GET" && r.segments.is_empty()),
+            "holds the grant {HOME}, but has no page at / (registry::add_route(\"GET\", \"/\", ...))"
+        );
     }
     Ok(LoadedApp {
         manifest,

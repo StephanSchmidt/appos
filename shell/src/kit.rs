@@ -1474,7 +1474,9 @@ impl Kit for Users {
 }
 
 /// The frame: the page the site's layout frames (layout.rs), for its
-/// layout handler. The grant is also what registry::set-layout needs.
+/// layout handler. The grant is also what registry::set-layout needs. And
+/// the grant home, which calls nothing: the app that holds it is the
+/// site's home page (web.rs, `home`).
 struct Frame;
 
 const FRAME: &str = "appos:framework/frame@0.1.0";
@@ -1486,7 +1488,10 @@ impl Kit for Frame {
     }
 
     fn grants(&self) -> Vec<Grant> {
-        vec![Grant::new(LAYOUT, "Frame every page of the site: registry::set-layout, frame::current", &["appos:framework/frame#current"], READ)]
+        vec![
+            Grant::new(LAYOUT, "Frame every page of the site: registry::set-layout, frame::current", &["appos:framework/frame#current"], READ),
+            Grant::new(crate::runtime::HOME, "Be the site's home page: / shows the app's own page at /", &[], READ),
+        ]
     }
 
     fn link(&self, linker: &mut KitLinker<'_>) -> anyhow::Result<()> {
@@ -1735,7 +1740,7 @@ mod tests {
         let kits = kits(&crm);
         assert_eq!(
             kits.names(),
-            ["kv-read", "kv-write", "user-read", "layout", "admin-read", "admin-write", "admin-deploy", "admin-off", "leads-read", "leads-write"]
+            ["kv-read", "kv-write", "user-read", "layout", "home", "admin-read", "admin-write", "admin-deploy", "admin-off", "leads-read", "leads-write"]
         );
         assert_eq!(kits.grant_for("acme:crm/leads", "count-leads").map(|g| g.name.as_str()), Some("leads-read"));
         assert!(kits.offers("acme:crm/leads") && kits.offers("appos:framework/kv") && !kits.offers("acme:crm/deals"));

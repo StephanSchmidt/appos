@@ -171,6 +171,13 @@ impl State {
         framing.into_iter().find(|a| !self.is_off(&a.manifest.app.id))
     }
 
+    /// The app that is the site's home page (the grant home), if one is
+    /// and it is on.
+    pub fn home(&self) -> Option<Arc<LoadedApp>> {
+        let homes: Vec<_> = self.apps.read().values().filter(|a| a.is_home()).cloned().collect();
+        homes.into_iter().find(|a| !self.is_off(&a.manifest.app.id))
+    }
+
     pub fn is_off(&self, id: &str) -> bool {
         self.off.read().contains(id)
     }
@@ -221,6 +228,11 @@ impl State {
             && let Some(other) = apps.values().find(|a| a.layout.is_some() && a.manifest.app.id != *id)
         {
             bail!("{} frames the site already (registry::set-layout): one layout at a time", other.manifest.app.id);
+        }
+        if app.is_home()
+            && let Some(other) = apps.values().find(|a| a.is_home() && a.manifest.app.id != *id)
+        {
+            bail!("{} is the home page already (grant {}): one at a time", other.manifest.app.id, crate::runtime::HOME);
         }
         for kit in apps.values().filter_map(|a| a.kit.as_ref()).filter(|k| k.id != *id) {
             kit.fits(None, &app.uses).map_err(|e| anyhow::anyhow!("{id} uses kit {}: {e}; build against the platform's WIT (appos sync)", kit.id))?;

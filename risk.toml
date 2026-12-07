@@ -6,5 +6,8 @@ kv-write = 2
 # Frames every page of the site: its HTML is on every page, and it is told
 # each page's path and title (registry.set-layout, docs/layout.md).
 layout = 6
+# Is the site's home page: everyone sees it first (the grant home,
+# docs/layout.md).
+home = 5
 # Grants together can be rated higher than each alone, like
 # "crm-read+fetch-post" = 9: an app that can do both can leak the CRM.

@@ -409,10 +409,10 @@ impl Manifest {
 
     /// Its grants that let it keep data: kv-write, and every kit's grant,
     /// as a kit may keep what it is handed. Reading kv or who is signed in,
-    /// and framing the site, keep nothing.
+    /// framing the site and being its home page keep nothing.
     pub fn keeping(&self) -> Vec<&str> {
         use crate::kit::{KV_READ, USER_READ};
-        let nothing = [KV_READ, USER_READ, crate::runtime::LAYOUT];
+        let nothing = [KV_READ, USER_READ, crate::runtime::LAYOUT, crate::runtime::HOME];
         self.capabilities.grant.iter().map(String::as_str).filter(|g| !nothing.contains(g)).collect()
     }
 

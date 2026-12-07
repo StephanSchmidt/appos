@@ -81,3 +81,12 @@ change.
 
 A layout's HTML is on every page, so `layout` is a grant to rate high in
 the risk file (`risk.toml` rates it 6).
+
+## The home page
+
+The shell's `/` lists the apps, which is for a team, not for visitors. An
+app holding the grant `home` is the home page instead: `/` shows its own
+page at `/`, which it must have. One app at a time; turned off, the list is
+back. The grant calls nothing, so the page is for anyone the app's page is
+for. Everyone sees it first, so rate it high in the risk file
+(`risk.toml` rates it 5).

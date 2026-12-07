@@ -89,6 +89,15 @@ pub fn bundle(version: &str, icon: Option<&str>) -> Bundle {
     }
 }
 
+/// testing.wat's app (GET / answers "ok") as `id`, holding `grants` (e.g.
+/// "'home'").
+pub fn app_bundle(id: &str, grants: &str) -> Bundle {
+    Bundle {
+        manifest: format!("[app]\nid = '{id}'\nname = 'App {id}'\nversion = '1'\nowner = 'Tests'\ngroup = 'Tests'\n[capabilities]\ngrant = [{grants}]\n"),
+        ..bundle("1", None)
+    }
+}
+
 /// The line of testing-layout.wat's init that names the layout handler.
 pub const SET_LAYOUT: &str = "      i32.const 29 i32.const 6 call $layout ;; SET-LAYOUT\n";
 

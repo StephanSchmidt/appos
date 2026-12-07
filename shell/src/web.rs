@@ -325,9 +325,21 @@ pub(crate) const SIGN_OUT: &str = "/_auth/sign-out";
 
 // ---- shell pages -----------------------------------------------------------
 
-/// Every app once, by name, with its icon; it links to its first menu
-/// entry.
-async fn home(State(shell): S, who: Who) -> Response {
+/// The site's home page: the page at / of the app with the grant home,
+/// as if asked at /<id>, so its links below its base work; else every app
+/// once, by name, with its icon, linking to its first menu entry.
+async fn home(State(shell): S, who: Who, mut req: Request) -> Response {
+    if let Some(app) = shell.state.home() {
+        let id = &app.manifest.app.id;
+        let to = match req.uri().query() {
+            Some(query) => format!("/{id}?{query}"),
+            None => format!("/{id}"),
+        };
+        if let Ok(uri) = to.parse() {
+            *req.uri_mut() = uri;
+            return dispatch(State(shell), who, req).await;
+        }
+    }
     let mut apps: Vec<(String, String, bool)> =
         shell.state.apps().iter().map(|(id, a)| (a.manifest.app.name.clone(), href(id, a.menu().next().map_or("/", |m| &m.path)), a.icon.is_some())).collect();
     apps.sort();
@@ -1406,6 +1418,42 @@ mod tests {
         let shell = crate::testing::shell(dir.path().to_path_buf());
         crate::deploy::deploy(&shell, &crate::testing::bundle("1", None).pack().unwrap(), Actor::Cli).await.unwrap();
         (dir, router(shell))
+    }
+
+    async fn page_at(router: &Router, uri: &str) -> (StatusCode, String) {
+        let req = Request::builder().uri(uri).header(header::HOST, "localhost").body(Body::empty()).unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        (status, String::from_utf8(to_bytes(resp.into_body(), 1 << 20).await.unwrap().to_vec()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn the_app_with_the_grant_home_is_the_home_page() {
+        use crate::testing::{app_bundle, layout_bundle};
+        let dir = tempfile::tempdir().unwrap();
+        let shell = crate::testing::shell(dir.path().to_path_buf());
+        let deploy = |bundle: crate::bundle::Bundle| {
+            let shell = shell.clone();
+            async move { crate::deploy::deploy(&shell, &bundle.pack().unwrap(), Actor::Cli).await.map(|_| ()) }
+        };
+        let site = router(shell.clone());
+        deploy(app_bundle("plain", "")).await.unwrap();
+        let (status, html) = page_at(&site, "/").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains("<h1>Apps</h1>"), "without one, the list of apps: {html}");
+
+        let err = deploy(layout_bundle("nopage", "'home'", "", false)).await.unwrap_err();
+        assert!(format!("{err:#}").contains("holds the grant home, but has no page at /"), "{err:#}");
+        deploy(app_bundle("start", "'home'")).await.unwrap();
+        let (status, html) = page_at(&site, "/?from=mail").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains("ok") && !html.contains("<h1>Apps</h1>"), "{html}");
+        assert_eq!(page_at(&site, "/start").await.1, html, "the same page as at its own place");
+        let err = deploy(app_bundle("other", "'home'")).await.unwrap_err();
+        assert!(format!("{err:#}").contains("start is the home page already"), "{err:#}");
+
+        shell.state.turn("start", false, Actor::Cli, None, None).await.unwrap();
+        assert!(page_at(&site, "/").await.1.contains("<h1>Apps</h1>"), "turned off, the list again");
     }
 
     #[tokio::test]
