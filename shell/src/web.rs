@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, FromRequest, Path, Query, RawQuery, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, RawQuery, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{any, get, post};
@@ -55,6 +55,10 @@ const ICON_CSP: &str = "default-src 'none'; script-src 'none'; style-src 'unsafe
 
 type S = State<Arc<Shell>>;
 
+/// The largest body a request may have, unless a kit's route takes more
+/// (`KitRoute::body_limit`).
+pub(crate) const BODY_MAX: usize = 256 * 1024;
+
 pub fn router(shell: Arc<Shell>) -> Router {
     Router::new()
         .route("/", get(home))
@@ -63,7 +67,7 @@ pub fn router(shell: Arc<Shell>) -> Router {
         .route("/assets/icons/{id}", get(icon))
         .merge(crate::auth::router(&shell.origin))
         .fallback(dispatch)
-        .layer(DefaultBodyLimit::max(256 * 1024))
+        .layer(DefaultBodyLimit::max(BODY_MAX))
         .layer(axum::middleware::from_fn_with_state(shell.clone(), crate::layout::apply))
         .layer(axum::middleware::from_fn_with_state(shell.clone(), crate::auth::identify))
         .layer(axum::middleware::from_fn(same_origin_writes))
@@ -957,7 +961,7 @@ async fn dispatch_app(shell: Arc<Shell>, who: Who, req: Request, htmx: bool) -> 
     let segments: Vec<&str> = decoded.iter().map(String::as_str).collect();
     let kits = shell.kits.now();
     let page = kits.page(method_of(&req).as_str(), &segments);
-    let req = match read_request(&shell, req, page.as_ref().is_some_and(|(route, ..)| route.for_programs())).await {
+    let req = match read_request(req, page.as_ref().map(|(route, ..)| *route)).await {
         Ok(req) => req,
         Err(e) => return e.into_response(),
     };
@@ -1065,16 +1069,27 @@ fn segments(path: &str) -> Vec<String> {
     path.split('/').filter(|s| !s.is_empty()).map(percent_decode).collect()
 }
 
-/// Reads the method, path, query, form and body; a body that is no form
-/// gets 400, except for an API (`api`), whose body is any bytes.
-async fn read_request(shell: &Arc<Shell>, req: Request, api: bool) -> Result<AppRequest, (StatusCode, String)> {
+/// Reads the method, path, query, form and body, the body up to the kit's
+/// route's limit (`route`; none for an app's page). A body that is no form
+/// gets 400, except for an API, whose body is any bytes, and a multipart
+/// form, which comes as it was sent.
+async fn read_request(req: Request, route: Option<&KitRoute>) -> Result<AppRequest, (StatusCode, String)> {
+    let api = route.is_some_and(KitRoute::for_programs);
+    let limit = route.map_or(BODY_MAX, KitRoute::limit);
     let method = method_of(&req);
     let path = req.uri().path().to_string();
     let query = pairs(req.uri().query());
     let headers = kit_headers(req.headers(), api);
-    let body = axum::body::Bytes::from_request(req, shell).await.map_err(|e| (e.status(), e.body_text()))?;
+    let multipart = req.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|t| t.trim_start().starts_with("multipart/form-data"));
+    let body = axum::body::to_bytes(req.into_body(), limit).await.map_err(|e| {
+        if std::error::Error::source(&e).is_some_and(|s| s.is::<http_body_util::LengthLimitError>()) {
+            (StatusCode::PAYLOAD_TOO_LARGE, format!("the body is larger than {limit} bytes"))
+        } else {
+            (StatusCode::BAD_REQUEST, format!("the body could not be read: {e}"))
+        }
+    })?;
     let form = match std::str::from_utf8(&body) {
-        _ if method == Method::GET => vec![],
+        _ if method == Method::GET || multipart => vec![],
         Ok(text) => pairs(Some(text)),
         Err(_) if api => vec![],
         Err(_) => return Err((StatusCode::BAD_REQUEST, "form body is not UTF-8".to_string())),
@@ -1315,7 +1330,7 @@ async fn platform_page(State(shell): S, who: Who, req: Request) -> Response {
     let segments: Vec<&str> = decoded.iter().map(String::as_str).collect();
     let kits = shell.kits.fixed().clone();
     let page = kits.platform_page(method_of(&req).as_str(), &segments);
-    let req = match read_request(&shell, req, page.as_ref().is_some_and(|(route, ..)| route.for_programs())).await {
+    let req = match read_request(req, page.as_ref().map(|(route, ..)| *route)).await {
         Ok(req) => req,
         Err(e) => return e.into_response(),
     };
@@ -1969,6 +1984,7 @@ mod tests {
                 KitRoute::put("/notes/:id", "notes-api", echo),
                 KitRoute::patch("/notes/:id", "notes-api", echo),
                 KitRoute::delete("/notes/:id", "notes-api", echo),
+                KitRoute::post("/notes/photo", "notes-api", echo).body_limit(512 * 1024),
                 KitRoute::any("/api/lists/*rest", "notes-api", echo).api(),
                 KitRoute::get("/api/broken", "notes-api", |_, _| Box::pin(async move { anyhow::bail!("the notes' database is down") })).api(),
                 KitRoute::get("/api/stream", "notes-api", stream).api(),
@@ -1998,7 +2014,7 @@ mod tests {
         }
         let response = app.clone().oneshot(req.body(body.into()).unwrap()).await.unwrap();
         let (status, headers) = (response.status(), response.headers().clone());
-        (status, headers, to_bytes(response.into_body(), 1 << 20).await.unwrap().to_vec())
+        (status, headers, to_bytes(response.into_body(), 16 << 20).await.unwrap().to_vec())
     }
 
     fn as_json(body: &[u8]) -> serde_json::Value {
@@ -2021,6 +2037,26 @@ mod tests {
         }
         assert_eq!(send(&app, "GET", "/notes/7", &[], "").await.0, StatusCode::NOT_FOUND);
         assert_eq!(send(&app, "PUT", "/notes/7", &[], vec![0xff]).await.0, StatusCode::BAD_REQUEST, "a page for people takes forms");
+    }
+
+    #[tokio::test]
+    async fn a_route_may_take_more_and_a_multipart_form_comes_as_sent() {
+        let (_dir, shell, _) = notes_shell(false, NOTES_OPEN).await;
+        let app = router(shell);
+        let photo =
+            [b"--x\r\nContent-Disposition: form-data; name=\"file\"; filename=\"bon.jpg\"\r\n\r\n".to_vec(), vec![0xff; 300 * 1024], b"\r\n--x--\r\n".to_vec()]
+                .concat();
+        let multipart = [("content-type", "multipart/form-data; boundary=x")];
+        let (status, _, body) = send(&app, "POST", "/notes/photo", &multipart, photo.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let seen = as_json(&body);
+        assert_eq!(seen["form"], serde_json::json!([]), "no form to parse");
+        assert_eq!(seen["body"].as_array().map(Vec::len), Some(photo.len()), "the body as it was sent");
+        // Other routes take 256 KB, and this one no more than it says.
+        let (status, _, _) = send(&app, "PUT", "/notes/7", &multipart, photo).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        let (status, _, _) = send(&app, "POST", "/notes/photo", &multipart, vec![0xff; 513 * 1024]).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
     }
 
     #[tokio::test]

@@ -338,6 +338,8 @@ pub struct KitRoute {
     handler: Handler,
     platform: bool,
     api: bool,
+    /// The largest body it takes, in bytes.
+    limit: usize,
 }
 
 impl KitRoute {
@@ -378,7 +380,16 @@ impl KitRoute {
 
     fn new(method: Option<&str>, path: &str, grant: &str, handler: Handler) -> KitRoute {
         let segments = path.split('/').filter(|s| !s.is_empty()).map(str::to_string).collect();
-        KitRoute { method: method.map(str::to_string), path: path.into(), segments, grant: grant.into(), handler, platform: false, api: false }
+        KitRoute {
+            method: method.map(str::to_string),
+            path: path.into(),
+            segments,
+            grant: grant.into(),
+            handler,
+            platform: false,
+            api: false,
+            limit: crate::web::BODY_MAX,
+        }
     }
 
     /// On the platform's listener, with the admin screen and the platform
@@ -407,6 +418,20 @@ impl KitRoute {
     /// Whether it is an API for programs (`api`).
     pub(crate) fn for_programs(&self) -> bool {
         self.api
+    }
+
+    /// Takes bodies of up to `bytes`, like a photo or a PDF; a route takes
+    /// 256 KB unless it says otherwise. A page's form sent as
+    /// multipart/form-data, as a file upload is, comes as it was sent:
+    /// `KitRequest::body`, with `form` empty.
+    pub fn body_limit(mut self, bytes: usize) -> KitRoute {
+        self.limit = bytes;
+        self
+    }
+
+    /// The largest body it takes, in bytes (`body_limit`).
+    pub(crate) fn limit(&self) -> usize {
+        self.limit
     }
 
     /// The grant the person needs.

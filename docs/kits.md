@@ -46,7 +46,11 @@ it checks them itself. AppOS still checks the route's grant first, so
 policy.csv says who may try: `p, anyone, api, zettel-api` lets every
 program reach `/api/...`. A refusal is a bare 403 and a failure a bare
 503, in plain text, never a page or the sign-in. `Reply::json` answers
-JSON. Bodies are at most 256 KB, as for apps.
+JSON. Bodies are at most 256 KB, as for apps, unless a route takes more:
+`.body_limit(10 << 20)` for a photo or a PDF, on an API or on a page for
+people. A file sent from a page's form comes as multipart/form-data, as it
+was sent (`KitRequest::body`, `form` empty); a body over the limit gets
+413.
 
 A kit with an API in axum keeps it: a route `any("/api/*rest", ...)`
 hands `req.to_http()` to its Router and answers with
