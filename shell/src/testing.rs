@@ -88,3 +88,22 @@ pub fn bundle(version: &str, icon: Option<&str>) -> Bundle {
         kit: None,
     }
 }
+
+/// The line of testing-layout.wat's init that names the layout handler.
+pub const SET_LAYOUT: &str = "      i32.const 29 i32.const 6 call $layout ;; SET-LAYOUT\n";
+
+/// The app that frames the site (testing-layout.wat) as `id`, holding
+/// `grants` (e.g. "'layout'"), with `set_layout` in place of SET_LAYOUT;
+/// without frame::current unless `frame`.
+pub fn layout_bundle(id: &str, grants: &str, set_layout: &str, frame: bool) -> Bundle {
+    let wat = include_str!("testing-layout.wat");
+    assert!(wat.contains(SET_LAYOUT));
+    let wat: String = wat.replace(SET_LAYOUT, set_layout).split_inclusive('\n').filter(|line| frame || !line.contains(";; FRAME")).collect();
+    Bundle {
+        manifest: format!("[app]\nid = '{id}'\nname = 'Site'\nversion = '1'\nowner = 'Tests'\ngroup = 'Tests'\n[capabilities]\ngrant = [{grants}]\n"),
+        wasm: wat.into_bytes(),
+        icon: None,
+        deps: None,
+        kit: None,
+    }
+}

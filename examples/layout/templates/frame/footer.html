@@ -1,0 +1,7 @@
+{%- if !frame.footer.is_empty() %}
+<footer class="site-footer">
+  <nav>
+    {%- for link in frame.footer %}<a href="{{ link.href }}">{{ link.label }}</a>{% endfor -%}
+  </nav>
+</footer>
+{%- endif %}

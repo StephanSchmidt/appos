@@ -1,0 +1,51 @@
+/* The site's frame: the header and the footer around every page. Each app
+   brings the CSS of its own pages. */
+body { margin: 0; }
+
+.site-header {
+  position: sticky; top: 0; z-index: 1000;
+  display: flex; align-items: center; gap: 1.25rem; flex-wrap: wrap;
+  padding: .7rem 1.5rem;
+  font: 500 15px/1.4 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  color: #0f1222;
+  background: rgba(255, 255, 255, .8);
+  backdrop-filter: saturate(160%) blur(16px);
+  -webkit-backdrop-filter: saturate(160%) blur(16px);
+  border-bottom: 1px solid rgba(15, 18, 34, .08);
+}
+.site-brand {
+  display: inline-flex; align-items: center; gap: .5rem;
+  font-weight: 800; letter-spacing: -.02em; color: inherit; text-decoration: none;
+}
+.site-header nav { display: flex; gap: .25rem; flex-wrap: wrap; }
+.site-header nav a { color: #5d6278; text-decoration: none; padding: .35rem .8rem; border-radius: 999px; }
+.site-header nav a:hover { color: #0f1222; background: rgba(15, 18, 34, .06); }
+.site-header nav a.active { color: #0f1222; background: rgba(109, 94, 252, .12); }
+.site-user { margin-left: auto; }
+.site-user form { margin: 0; }
+.site-user a, .site-user button {
+  font: inherit; color: #0f1222; text-decoration: none; cursor: pointer;
+  padding: .35rem .8rem; border-radius: 999px; border: 1px solid rgba(15, 18, 34, .12); background: transparent;
+}
+.site-user a:hover, .site-user button:hover { background: rgba(15, 18, 34, .06); }
+
+.site-footer {
+  margin-top: 3rem; padding: 1.25rem 1.5rem;
+  font: 400 14px/1.4 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  border-top: 1px solid rgba(15, 18, 34, .08);
+}
+.site-footer nav { display: flex; gap: 1.25rem; flex-wrap: wrap; }
+.site-footer nav a { color: #5d6278; text-decoration: none; }
+.site-footer nav a:hover { color: #0f1222; text-decoration: underline; }
+
+@media (prefers-color-scheme: dark) {
+  .site-header { color: #eef0ff; background: rgba(16, 17, 28, .8); border-color: rgba(255, 255, 255, .08); }
+  .site-header nav a, .site-footer nav a { color: #9aa0bd; }
+  .site-header nav a:hover, .site-header nav a.active { color: #eef0ff; background: rgba(255, 255, 255, .08); }
+  .site-user a, .site-user button { color: #eef0ff; border-color: rgba(255, 255, 255, .16); }
+  .site-user a:hover, .site-user button:hover { background: rgba(255, 255, 255, .08); }
+  .site-footer { border-color: rgba(255, 255, 255, .08); }
+  .site-footer nav a:hover { color: #eef0ff; }
+}
+
+@media print { .site-header, .site-footer { display: none; } }

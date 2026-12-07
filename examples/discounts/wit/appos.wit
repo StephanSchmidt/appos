@@ -1,15 +1,22 @@
 // The AppOS contract between the shell and an app.
 //
 // The shell calls the app:
-//   init    once, when the shell loads the app: it registers routes and menu
-//           entries through `registry`.
+//   init    once, when the shell loads the app: it registers routes, menu
+//           entries and links through `registry`.
 //   start   once per request, in a fresh sandbox, with the request's data.
 //           The app builds the page with `page` calls (set-html, add-header)
 //           and calls page.done: the app stops there and is unloaded, and
 //           the shell sends the result to the browser.
 //
+// The shell frames every page: a header with the apps' menu above it, a
+// footer below. One app may take that over (registry.set-layout): the
+// shell then starts its layout handler for each full page, and the HTML
+// it sets as "header" and "footer" goes around the page. Without one, or
+// when it fails, the shell's own frame is there.
+//
 // `kv` needs grants in the app's manifest: `kv-read` for get and scan,
-// `kv-write` for set and delete. `users` needs `user-read`.
+// `kv-write` for set and delete. `users` needs `user-read`, `frame` and
+// registry.set-layout need `layout`.
 // The platform's policy can say who may use a grant: a host call it
 // denies ends the request, writes nothing, and the shell sends the visitor
 // to sign in or shows "not allowed".
@@ -39,7 +46,62 @@ interface types {
 interface registry {
     /// `path` is below the app's base; `:name` segments become params.
     add-route: func(method: string, path: string, handler: string);
+    /// A menu entry: a link in the region "nav".
     add-menu: func(label: string, path: string);
+    /// A link in a region of the site's frame, such as "footer" ("nav" is
+    /// the menu's). `path` is below the app's base. The layout decides
+    /// where each region shows; the shell's own frame shows "nav" in the
+    /// header and "footer" at the bottom. A region's name: lowercase
+    /// letters, digits and "-".
+    add-link: func(region: string, label: string, path: string);
+    /// This app frames every page of the site: for each full page the
+    /// shell starts `handler`, which reads the page with frame.current and
+    /// sets "header" and "footer" (and may add to <head>, its <title>
+    /// naming the tab instead of the page's). Once per app,
+    /// with the grant `layout`; one app on the site at a time.
+    set-layout: func(handler: string);
+}
+
+/// The page a layout frames. Only in the layout's handler (see
+/// registry.set-layout); it needs the grant `layout`.
+interface frame {
+    record link {
+        label: string,
+        /// Where it goes on the site, e.g. "/events/new".
+        href: string,
+        /// The page shown is this link's, or one below it.
+        active: bool,
+    }
+
+    record region {
+        /// "nav" holds the apps' menu entries; the others are what apps
+        /// add with registry.add-link, such as "footer".
+        name: string,
+        /// In the order of the apps' ids, each app's in the order it added
+        /// them.
+        links: list<link>,
+    }
+
+    record framed {
+        /// The framed page's path on the site, e.g. "/events/new".
+        path: string,
+        /// Its title: the one the page set (page.add-header with a
+        /// <title>), else the app's name or the shell page's. A <title>
+        /// the layout adds names the tab instead.
+        title: string,
+        /// The app or kit whose page it is; none for the shell's own
+        /// pages, like the list of apps and its messages.
+        app: option<string>,
+        regions: list<region>,
+        /// Sign-in is on and nobody is signed in: where to sign in and
+        /// come back to this page.
+        sign-in: option<string>,
+        /// Someone is signed in: where to POST to sign out. Who it is:
+        /// users.current, with the grant user-read.
+        sign-out: option<string>,
+    }
+
+    current: func() -> framed;
 }
 
 /// The page for the current request. Only callable during `start`.
@@ -133,6 +195,7 @@ world app {
     import log;
     import kv;
     import users;
+    import frame;
     // The platform's kits: appos new and appos sync add their interfaces.
 
     export handler;

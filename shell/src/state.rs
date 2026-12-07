@@ -164,6 +164,13 @@ impl State {
         self.apps.read().clone()
     }
 
+    /// The app that frames the site (registry::set-layout), if one does
+    /// and it is on.
+    pub fn layout(&self) -> Option<Arc<LoadedApp>> {
+        let framing: Vec<_> = self.apps.read().values().filter(|a| a.layout.is_some()).cloned().collect();
+        framing.into_iter().find(|a| !self.is_off(&a.manifest.app.id))
+    }
+
     pub fn is_off(&self, id: &str) -> bool {
         self.off.read().contains(id)
     }
@@ -209,6 +216,11 @@ impl State {
         {
             let (is, isnt) = if other.is_kit() { ("a kit", "an app") } else { ("an app", "a kit") };
             bail!("{id} is {is} here, not {isnt}");
+        }
+        if app.layout.is_some()
+            && let Some(other) = apps.values().find(|a| a.layout.is_some() && a.manifest.app.id != *id)
+        {
+            bail!("{} frames the site already (registry::set-layout): one layout at a time", other.manifest.app.id);
         }
         for kit in apps.values().filter_map(|a| a.kit.as_ref()).filter(|k| k.id != *id) {
             kit.fits(None, &app.uses).map_err(|e| anyhow::anyhow!("{id} uses kit {}: {e}; build against the platform's WIT (appos sync)", kit.id))?;

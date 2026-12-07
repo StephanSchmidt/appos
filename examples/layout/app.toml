@@ -1,0 +1,10 @@
+[app]
+id = "layout"
+name = "Layout"
+version = "0.1.0"
+owner = "Web Team <web@example.com>"
+group = "Web"
+wasm = "target/wasm32-wasip2/release/layout.wasm"
+
+[capabilities]
+grant = ["layout"]

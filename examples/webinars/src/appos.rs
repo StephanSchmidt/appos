@@ -5,10 +5,17 @@
 //! own code elsewhere. It uses serde and serde_json: keep them in Cargo.toml.
 //!
 //! An app has two functions. `init` runs once and registers its modules'
-//! routes and menu entries (`register(MODULES)`). `start` runs per request
-//! (`dispatch(MODULES, ...)`): it sets named HTML with `page::set_html`
-//! ("page" for the whole page, any other name for an htmx update of the
-//! element with that id) and calls `page::done()`.
+//! routes and menu entries (`register(MODULES)`), and links in other
+//! regions of the site's frame, such as the footer
+//! (`registry::add_link("footer", "Imprint", "/imprint")`). `start` runs
+//! per request (`dispatch(MODULES, ...)`): it sets named HTML with
+//! `page::set_html` ("page" for the whole page, any other name for an htmx
+//! update of the element with that id) and calls `page::done()`.
+//!
+//! One app may frame the whole site instead of the shell, with the grant
+//! layout: its `init` calls `registry::set_layout("layout")`, and for each
+//! full page `start` gets "layout": it reads the page with
+//! `frame::current()` and sets "header" and "footer".
 //!
 //! Templates are Askama, in `templates/`. A `{% block name %}` doubles as the
 //! fragment `name`: list it in `blocks = [...]` and render it with `as_name()`.
@@ -23,6 +30,10 @@ wit_bindgen::generate!({
     generate_all,
 });
 
+/// The page a layout frames: `frame::current()`, with the grant layout, in
+/// the handler `registry::set_layout` named.
+#[allow(unused_imports)]
+pub use self::appos::framework::frame;
 pub use self::appos::framework::types::Request;
 /// Who is signed in: `users::current()`, with the grant user-read.
 #[allow(unused_imports)]

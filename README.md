@@ -45,7 +45,9 @@ appos guide                         # how apps work
 appos CLI to build an app" is meant to be enough. The shell calls an app's
 `init()` once and its `start()` for each request, in a fresh sandbox; the
 app builds the page with host calls like `page::set-html` and `kv::get`
-([docs/apps.md](docs/apps.md)).
+([docs/apps.md](docs/apps.md)). The shell frames every page with a header
+and a footer; one app may replace that frame with the site's own
+([docs/layout.md](docs/layout.md)).
 
 ## Hardening
 

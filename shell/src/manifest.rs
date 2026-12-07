@@ -408,11 +408,12 @@ impl Manifest {
     }
 
     /// Its grants that let it keep data: kv-write, and every kit's grant,
-    /// as a kit may keep what it is handed. Reading kv or who is signed in
-    /// keeps nothing.
+    /// as a kit may keep what it is handed. Reading kv or who is signed in,
+    /// and framing the site, keep nothing.
     pub fn keeping(&self) -> Vec<&str> {
         use crate::kit::{KV_READ, USER_READ};
-        self.capabilities.grant.iter().map(String::as_str).filter(|g| ![KV_READ, USER_READ].contains(g)).collect()
+        let nothing = [KV_READ, USER_READ, crate::runtime::LAYOUT];
+        self.capabilities.grant.iter().map(String::as_str).filter(|g| !nothing.contains(g)).collect()
     }
 
     /// What data the app keeps, each entry with a what, where and why. A

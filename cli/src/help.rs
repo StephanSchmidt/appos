@@ -73,7 +73,7 @@ change as it grows.
 
 Each section also prints on its own: appos guide <section>, one of files,
 lifecycle, request, page, templates, htmx, forms, storage, users, errors,
-styles, rules, git, dev, testing, typescript, java, kits.
+styles, layout, rules, git, dev, testing, typescript, java, kits.
 
 FILES (as appos new creates them)
   app.toml             id, name, version, owner (who to ask about the app,
@@ -128,7 +128,9 @@ LIFECYCLE
                          const MODULES: &[Module] = &[tasks::MODULE];
                        and init() registers them: appos::register(MODULES).
                        Paths are below the app's base; :name segments arrive as
-                       req.param("name").
+                       req.param("name"). Links in other places of the
+                       site's frame, such as the footer, also go here:
+                         registry::add_link("footer", "Imprint", "/imprint");
   start(handler, req)  runs per request in a fresh sandbox: nothing in memory
                        survives between requests, keep state in kv.
                        appos::dispatch(MODULES, &handler, &req) calls the
@@ -317,12 +319,39 @@ ERRORS
   shell, and the request writes nothing. The app does nothing about it.
 
 STYLES
-  The app's design is entirely the app's: any HTML, any modern CSS. The
-  shell adds only the top bar with the menu (its classes start with appos-).
+  The app's design is entirely the app's: any HTML, any modern CSS. Around
+  it is only the site's frame (LAYOUT): the shell's has a top bar with the
+  menu and a footer, with classes that start with appos-.
   CSS goes into <head> with page::add_header (appos::style(css) wraps it in
   <style>) or into style="..." attributes. The shell serves no files for
   apps and blocks other sites, so use CSS, system fonts, inline SVG and
   data: URLs rather than external stylesheets, fonts or images.
+
+LAYOUT
+  The shell frames every page: a header with the brand, the apps' menu and
+  sign-in above it, a footer with the apps' "footer" links below it. One
+  app on the site may frame it instead, with a header, a footer and a look
+  of its own. The shell's frame is there while none does, and for any page
+  the layout fails on, so a broken layout doesn't take the site down.
+  examples/layout in the AppOS repository frames the site the way the
+  shell does: copy it and change its templates.
+  Apps put links in the frame's regions in init(). The menu is the region
+  "nav" (Module's menu), the others are named by the app's choice; the
+  shell's frame shows "footer":
+      registry::add_link("footer", "Imprint", "/imprint");
+  The layout app holds the grant "layout", and its init() names the
+  handler that frames:
+      registry::set_layout("layout");
+  For every full page (not for htmx updates) the shell starts that handler.
+  frame::current() tells it the page: its path and title, the app whose
+  page it is, each region with its links (label, href, active: the page is
+  this link's or below it) and where to sign in or out. The handler sets
+  "header" and "footer" with page::set_html (one may be empty) and may add
+  CSS (appos::style); a <title> it adds (appos::title) names the tab
+  instead of the page's own. The page goes between them, in <main>. Anything else (another
+  name, a status, a redirect, a panic) and the page shows in the shell's
+  frame. One app frames the site at a time: a deploy of a second one is
+  refused.
 
 RULES
   - No JavaScript of your own: the shell's Content Security Policy blocks
@@ -855,8 +884,8 @@ const HELP_GUIDE: &str = "appos guide [section]
 
 Prints how apps work: routes, the page, htmx, storage, styles, rules.
 With a section, only that one: files, lifecycle, request, page, templates,
-htmx, forms, storage, users, errors, styles, rules, git, dev, testing,
-typescript, java, kits.
+htmx, forms, storage, users, errors, styles, layout, rules, git, dev,
+testing, typescript, java, kits.
 ";
 
 /// A command's help, for `appos <command> --help`.
@@ -898,6 +927,7 @@ const SECTIONS: &[(&str, &str)] = &[
     ("users", "USERS"),
     ("errors", "ERRORS"),
     ("styles", "STYLES"),
+    ("layout", "LAYOUT"),
     ("rules", "RULES"),
     ("git", "GIT"),
     ("dev", "LOCAL DEVELOPMENT"),

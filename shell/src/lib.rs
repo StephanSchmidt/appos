@@ -14,6 +14,7 @@ mod deploy;
 pub mod deps;
 mod fetch;
 pub mod kit;
+mod layout;
 mod log_filter;
 mod manifest;
 mod outbox;

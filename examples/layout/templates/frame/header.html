@@ -1,0 +1,13 @@
+{# The site's brand: change the name and the logo. #}
+<header class="site-header">
+  <a class="site-brand" href="/"><svg viewBox="2.5 11.5 45 25" width="36" height="20" aria-hidden="true"><path d="M26 17.5h13M26 24h21M26 30.5h9" stroke="currentColor" stroke-width="3"/><rect x="4" y="13" width="22" height="22" fill="#ffd23f" stroke="currentColor" stroke-width="2.5"/></svg>AppOS</a>
+  <nav>
+    {%- for link in frame.nav %}<a href="{{ link.href }}"{% if link.active %} class="active"{% endif %}>{{ link.label }}</a>{% endfor -%}
+  </nav>
+  {%- if let Some(href) = frame.sign_in %}
+  <div class="site-user"><a href="{{ href }}">Sign in</a></div>
+  {%- endif %}
+  {%- if let Some(action) = frame.sign_out %}
+  <div class="site-user"><form method="post" action="{{ action }}"><button>Sign out</button></form></div>
+  {%- endif %}
+</header>

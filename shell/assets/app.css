@@ -36,6 +36,16 @@ body { margin: 0; }
 }
 .appos-user a:hover, .appos-user button:hover { background: rgba(15, 18, 34, .06); }
 
+/* the footer: the apps' "footer" links */
+.appos-footer {
+  margin-top: 3rem; padding: 1.25rem 1.5rem;
+  font: 400 14px/1.4 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  border-top: 1px solid rgba(15, 18, 34, .08);
+}
+.appos-footer nav { display: flex; gap: 1.25rem; flex-wrap: wrap; }
+.appos-footer nav a { color: #5d6278; text-decoration: none; }
+.appos-footer nav a:hover { color: #0f1222; text-decoration: underline; }
+
 /* the shell's forms (sign-in) */
 .appos-form { display: grid; gap: 1rem; max-width: 420px; }
 .appos-form label { display: grid; gap: .35rem; font-weight: 600; }
@@ -80,6 +90,9 @@ a.appos-card:hover { border-color: #6d5efc; }
   .appos-user a:hover, .appos-user button:hover { background: rgba(255, 255, 255, .08); }
   .appos-form input { background: #171826; border-color: rgba(255, 255, 255, .16); }
   .appos-error { color: #ff8a80; }
+  .appos-footer { border-color: rgba(255, 255, 255, .08); }
+  .appos-footer nav a { color: #9aa0bd; }
+  .appos-footer nav a:hover { color: #eef0ff; }
 }
 
-@media print { .appos-topbar { display: none; } }
+@media print { .appos-topbar, .appos-footer { display: none; } }

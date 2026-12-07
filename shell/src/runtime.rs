@@ -2,9 +2,10 @@
 //! linker holds only the interfaces its manifest grants, and WASI has no
 //! files, no network and no environment.
 //!
-//! `init` runs once when the app is loaded and registers routes and menu
-//! entries. `call` runs once per request, in a fresh instance, as one kv
-//! transaction (tx.rs).
+//! `init` runs once when the app is loaded and registers routes, menu
+//! entries and links, and maybe the site's layout. `call` runs once per
+//! request, in a fresh instance, as one kv transaction (tx.rs); for the
+//! layout (layout.rs) it gets the page it frames.
 //!
 //! A Wasm kit (wasm_kit.rs) loads here too: its imports are checked as an
 //! app's, and if it exports the handler it has pages like an app, in its
@@ -44,6 +45,7 @@ wasmtime::component::bindgen!({
     exports: { default: async },
 });
 
+pub use appos::framework::frame;
 use appos::framework::{log, page, registry, types};
 pub use types::Request;
 
@@ -152,10 +154,25 @@ impl Route {
     }
 }
 
+/// A link an app added to a region of the frame: a menu entry is one in
+/// NAV.
 #[derive(Debug, Clone)]
-pub struct MenuEntry {
+pub struct Link {
+    pub region: String,
     pub label: String,
+    /// Below the app's base.
     pub path: String,
+}
+
+/// The region of the menu entries.
+pub const NAV: &str = "nav";
+/// The grant to frame the site: registry::set-layout and frame::current.
+pub const LAYOUT: &str = "layout";
+
+/// A region's name: lowercase letters, digits and "-", up to 32.
+fn valid_region(region: &str) -> wasmtime::Result<()> {
+    let ok = !region.is_empty() && region.len() <= 32 && region.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    if ok { Ok(()) } else { Err(wasmtime::format_err!("region {region:?}: lowercase letters, digits and -, up to 32")) }
 }
 
 /// What an app built for one request; the shell turns it into HTTP.
@@ -201,13 +218,12 @@ pub struct Cost {
 enum Phase {
     Init {
         routes: Vec<Route>,
-        menu: Vec<MenuEntry>,
+        links: Vec<Link>,
+        /// The handler registry::set-layout named.
+        layout: Option<String>,
     },
     /// `done` is set by page.done, which stops the app.
-    Start {
-        page: Page,
-        done: bool,
-    },
+    Start { page: Page, done: bool },
 }
 
 pub struct Ctx {
@@ -252,6 +268,15 @@ pub struct Ctx {
     hosts: Arc<[String]>,
     /// A Wasm kit in a call its caller waits for: it only reads.
     waits: bool,
+    /// The page a layout frames, for frame::current: set when the shell
+    /// starts the layout's handler.
+    pub(crate) frame: Option<frame::Framed>,
+}
+
+impl Phase {
+    fn init() -> Phase {
+        Phase::Init { routes: vec![], links: vec![], layout: None }
+    }
 }
 
 /// Track allocations across all memories/tables in the store. Wasmtime
@@ -315,7 +340,10 @@ pub struct LoadedApp {
     /// The app's icon.svg, if it has one.
     pub icon: Option<String>,
     pub routes: Vec<Route>,
-    pub menu: Vec<MenuEntry>,
+    /// Its menu entries (NAV) and the links it adds to other regions.
+    pub links: Vec<Link>,
+    /// Its layout handler, if it frames the site.
+    pub layout: Option<String>,
     pub concurrency: Arc<tokio::sync::Semaphore>,
     /// Requests run side by side (read). One that runs again after a
     /// conflict runs alone (write), so it can't conflict again.
@@ -333,6 +361,11 @@ impl LoadedApp {
     /// Whether it is a Wasm kit.
     pub fn is_kit(&self) -> bool {
         self.kit.is_some()
+    }
+
+    /// Its menu entries.
+    pub fn menu(&self) -> impl Iterator<Item = &Link> {
+        self.links.iter().filter(|l| l.region == NAV)
     }
 }
 
@@ -471,10 +504,10 @@ pub async fn load(engine: &Engine, db: Db, kits: &Kits, app: &Checked, data: &Pa
     let handler = component.component_type().exports(engine).any(|(name, _)| name.starts_with("appos:framework/handler"));
     let pre = if kit.is_none() || handler { Some(AppPre::new(instance)?) } else { None };
 
-    let (mut routes, mut menu) = (vec![], vec![]);
+    let (mut routes, mut links, mut layout) = (vec![], vec![], None);
     if let Some(pre) = &pre {
         let budget = Budget::of(&manifest, AdminLimits::default());
-        let phase = Phase::Init { routes: vec![], menu: vec![] };
+        let phase = Phase::init();
         let mut store = new_store(engine, &manifest.app.id, db.clone(), phase, budget, kit.as_deref().map(|k| &k.sandbox));
         let deadline = Instant::now() + manifest.time_limit();
         let init = timeout_at(deadline, async {
@@ -487,18 +520,25 @@ pub async fn load(engine: &Engine, db: Db, kits: &Kits, app: &Checked, data: &Pa
             Ok(Err(e)) => return Err(anyhow::Error::from(e).context("init failed")),
             Err(_) => bail!("init took longer than {} s", manifest.time_limit().as_secs()),
         }
-        let Phase::Init { routes: r, menu: m } = &mut store.data_mut().phase else { unreachable!() };
-        (routes, menu) = (std::mem::take(r), std::mem::take(m));
-        if routes.is_empty() && kit.is_none() {
+        let Phase::Init { routes: r, links: l, layout: f } = &mut store.data_mut().phase else { unreachable!() };
+        (routes, links, layout) = (std::mem::take(r), std::mem::take(l), f.take());
+        if routes.is_empty() && kit.is_none() && layout.is_none() {
             bail!("init registered no routes; call registry::add_route");
         }
+    }
+    match (&layout, manifest.grants(LAYOUT)) {
+        (Some(_), _) if kit.is_some() => bail!("a kit can't frame the site: registry::set-layout is for an app"),
+        (Some(_), false) => bail!("registry::set-layout needs the grant {LAYOUT} (add it to [capabilities] grant in {})", manifest.file()),
+        (None, true) => bail!("holds the grant {LAYOUT}, but init called no registry::set-layout"),
+        _ => {}
     }
     Ok(LoadedApp {
         manifest,
         label: app.label.clone(),
         icon: app.bundle.icon.clone(),
         routes,
-        menu,
+        links,
+        layout,
         concurrency: Arc::new(tokio::sync::Semaphore::new(max_concurrent())),
         turns: tokio::sync::RwLock::new(()),
         pre,
@@ -556,6 +596,7 @@ fn new_store(engine: &Engine, id: &str, db: Db, phase: Phase, budget: Budget, ki
         kit_failed: None,
         hosts: kit.map(|k| k.hosts.clone()).unwrap_or_default(),
         waits: false,
+        frame: None,
     };
     let mut store = Store::new(engine, ctx);
     store.limiter(|c| c);
@@ -570,7 +611,9 @@ fn new_store(engine: &Engine, id: &str, db: Db, phase: Phase, budget: Budget, ki
 /// writes are dropped and the request runs again from the start, this time
 /// alone. All runs together get the budget's time. Only the run that
 /// counts prints its log lines.
-/// `live` tells kits which apps serve.
+/// `live` tells kits which apps serve. `frame` is the page a layout's
+/// handler frames (layout.rs), none for any other request.
+#[allow(clippy::too_many_arguments)]
 pub async fn call(
     app: &LoadedApp,
     handler: &str,
@@ -579,6 +622,7 @@ pub async fn call(
     access: Access,
     user: Option<User>,
     live: Live,
+    frame: Option<frame::Framed>,
 ) -> (Result<Page, Failed>, Cost) {
     let deadline = Instant::now() + budget.time;
     let Some(pre) = &app.pre else {
@@ -610,7 +654,7 @@ pub async fn call(
                 Err(_) => return (Err(timeout()), cost),
             }
         };
-        let (result, mut ctx, fuel) = run_once(app, pre, handler, req, deadline, budget, access, &cx).await;
+        let (result, mut ctx, fuel) = run_once(app, pre, handler, req, deadline, budget, access, &cx, frame.as_ref()).await;
         cost.fuel = fuel;
         cost.io = ctx.io_used;
         let page = match result {
@@ -655,6 +699,7 @@ async fn run_once(
     budget: Budget,
     access: Access,
     cx: &Context,
+    frame: Option<&frame::Framed>,
 ) -> (Result<Page, Failed>, Ctx, u64) {
     let page = Page { status: 200, redirect: None, head: vec![], html: vec![] };
     let phase = Phase::Start { page, done: false };
@@ -662,6 +707,7 @@ async fn run_once(
     store.data_mut().tx = Tx::with_deadline(deadline.into_std());
     store.data_mut().access = access;
     store.data_mut().context = Some(cx.clone());
+    store.data_mut().frame = frame.cloned();
     let ran = timeout_at(deadline, async {
         let instance = pre.instantiate_async(&mut store).await?;
         instance.appos_framework_handler().call_start(&mut store, handler, req).await
@@ -669,7 +715,7 @@ async fn run_once(
     .await;
     let fuel = budget.fuel - store.get_fuel().unwrap_or(0);
     let mut ctx = store.into_data();
-    let Phase::Start { page, done } = std::mem::replace(&mut ctx.phase, Phase::Init { routes: vec![], menu: vec![] }) else { unreachable!() };
+    let Phase::Start { page, done } = std::mem::replace(&mut ctx.phase, Phase::init()) else { unreachable!() };
     // Denied ends the request, whatever the app did after.
     if let Some(grant) = ctx.denied.take() {
         return (Err(Failed::new(Outcome::Denied, anyhow::anyhow!("denied {grant}"))), ctx, fuel);
@@ -948,10 +994,34 @@ impl registry::Host for Ctx {
 
     fn add_menu(&mut self, label: String, path: String) -> wasmtime::Result<()> {
         self.in_init("registry::add_menu")?;
-        self.host_allocation(label.len() + path.len() + size_of::<MenuEntry>(), 0)?;
+        self.link(NAV.to_string(), label, path)
+    }
+
+    fn add_link(&mut self, region: String, label: String, path: String) -> wasmtime::Result<()> {
+        self.in_init("registry::add_link")?;
+        valid_region(&region)?;
+        self.link(region, label, path)
+    }
+
+    fn set_layout(&mut self, handler: String) -> wasmtime::Result<()> {
+        self.in_init("registry::set_layout")?;
+        self.host_allocation(handler.len(), 0)?;
+        if let Phase::Init { layout, .. } = &mut self.phase {
+            if layout.is_some() {
+                return Err(wasmtime::format_err!("registry::set-layout: once per app"));
+            }
+            *layout = Some(handler);
+        }
+        Ok(())
+    }
+}
+
+impl Ctx {
+    fn link(&mut self, region: String, label: String, path: String) -> wasmtime::Result<()> {
+        self.host_allocation(region.len() + label.len() + path.len() + size_of::<Link>(), 0)?;
         valid_path(&path)?;
-        if let Phase::Init { menu, .. } = &mut self.phase {
-            menu.push(MenuEntry { label, path });
+        if let Phase::Init { links, .. } = &mut self.phase {
+            links.push(Link { region, label, path });
         }
         Ok(())
     }
@@ -1105,7 +1175,7 @@ mod tests {
     #[test]
     fn kit_calls_go_at_most_max_depth_deep() {
         let budget = Budget { fuel: FUEL, memory: MEMORY, time: Duration::from_secs(1) };
-        let mut store = new_store(&engine().unwrap(), "test", crate::tx::in_memory(), Phase::Init { routes: vec![], menu: vec![] }, budget, None);
+        let mut store = new_store(&engine().unwrap(), "test", crate::tx::in_memory(), Phase::init(), budget, None);
         let ctx = store.data_mut();
         let deadline = std::time::Instant::now() + Duration::from_secs(1);
         ctx.context = Some(Context::new(About { app: "test".into(), user: None, page: None, deadline, may: vec![], live: Live::default(), own: None }));
@@ -1156,7 +1226,7 @@ mod tests {
     fn store(engine: &Engine) -> Store<Ctx> {
         let manifest = Manifest::parse("[app]\nid = 'test'\nname = 'Test'\nversion = '1'").unwrap();
         let db = crate::tx::in_memory();
-        new_store(engine, &manifest.app.id, db, Phase::Init { routes: vec![], menu: vec![] }, Budget::of(&manifest, AdminLimits::default()), None)
+        new_store(engine, &manifest.app.id, db, Phase::init(), Budget::of(&manifest, AdminLimits::default()), None)
     }
 
     #[tokio::test]
@@ -1183,7 +1253,7 @@ mod tests {
         let engine = engine().unwrap();
         let manifest = Manifest::parse("[app]\nid = 'test'\nname = 'Test'\nversion = '1'").unwrap();
         let module = wasmtime::Module::new(&engine, "(module (memory 300))").unwrap();
-        let mut small = new_store(&engine, &manifest.app.id, crate::tx::in_memory(), Phase::Init { routes: vec![], menu: vec![] }, b, None);
+        let mut small = new_store(&engine, &manifest.app.id, crate::tx::in_memory(), Phase::init(), b, None);
         assert!(wasmtime::Instance::new_async(&mut small, &module, &[]).await.is_err());
         assert!(small.data().over_memory);
         assert!(wasmtime::Instance::new_async(&mut store(&engine), &module, &[]).await.is_ok());

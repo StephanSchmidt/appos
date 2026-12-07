@@ -1,7 +1,8 @@
 //! HTTP: the shell's own pages, the kits' pages (kit.rs `KitRoute`), and
 //! dispatch of `/<app-id>/...` to apps.
 //!
-//! The shell owns the page: layout, menu, scripts. Per request an app sets
+//! The shell owns the page: frame, menu, scripts. The frame is the shell's
+//! own (`layout`), or the site's layout app's (layout.rs). Per request an app sets
 //! named HTML ("page" is the whole page content), may add to `<head>`, and
 //! calls done. For htmx requests every name but "page" is swapped into the
 //! element with that id. htmx swaps 422 (invalid input) like 200, so an app
@@ -63,6 +64,7 @@ pub fn router(shell: Arc<Shell>) -> Router {
         .merge(crate::auth::router(&shell.origin))
         .fallback(dispatch)
         .layer(DefaultBodyLimit::max(256 * 1024))
+        .layer(axum::middleware::from_fn_with_state(shell.clone(), crate::layout::apply))
         .layer(axum::middleware::from_fn_with_state(shell.clone(), crate::auth::identify))
         .layer(axum::middleware::from_fn(same_origin_writes))
         .layer(axum::middleware::from_fn_with_state(own_hosts(&[&shell.origin]), own_host))
@@ -173,27 +175,27 @@ pub fn escape(s: &str) -> String {
 
 // ---- layout ----------------------------------------------------------------
 
-/// Where a menu entry's `path` of app `id` is.
+/// Where a link's `path` of app `id` is.
 fn href(id: &str, path: &str) -> String {
     if path == "/" { format!("/{id}") } else { format!("/{id}{path}") }
 }
 
-/// Every app's menu entries, as (label, href).
-fn menu(shell: &Shell) -> Vec<(String, String)> {
-    let mut links = Vec::new();
+/// Every app's links, by region, as (label, href): the apps in the order
+/// of their ids, each app's links in the order it added them. "nav", the
+/// menu, is always there.
+pub(crate) fn regions(shell: &Shell) -> BTreeMap<String, Vec<(String, String)>> {
+    let mut regions = BTreeMap::from([(runtime::NAV.to_string(), vec![])]);
     for (id, app) in shell.state.apps() {
-        for entry in &app.menu {
-            links.push((entry.label.clone(), href(&id, &entry.path)));
+        for link in &app.links {
+            regions.entry(link.region.clone()).or_insert_with(Vec::new).push((link.label.clone(), href(&id, &link.path)));
         }
     }
-    links
+    regions
 }
 
-/// The full page. `head` is HTML from the app; if it has a <title>, that
-/// replaces the default `title`.
 /// The menu entry the page at `current` is under: of /survey and
 /// /survey/results, only the second on /survey/results.
-fn active<'a>(links: &'a [(String, String)], current: &str) -> Option<&'a String> {
+pub(crate) fn active<'a>(links: &'a [(String, String)], current: &str) -> Option<&'a String> {
     links
         .iter()
         .map(|(_, href)| href)
@@ -201,17 +203,36 @@ fn active<'a>(links: &'a [(String, String)], current: &str) -> Option<&'a String
         .max_by_key(|href| href.len())
 }
 
+/// The shell's own frame around `main`: the brand, the menu and who is
+/// signed in above it, the "footer" links below it.
 fn layout(shell: &Shell, who: &Who, current: &str, title: &str, head: &[String], main: &str) -> String {
     let user = user_bar(shell, who, current);
-    let links = menu(shell);
-    let active = active(&links, current);
-    let nav: String = links
-        .iter()
-        .map(|(label, href)| {
-            let class = if Some(href) == active { r#" class="active""# } else { "" };
-            format!(r#"<a href="{}"{class}>{}</a>"#, escape(href), escape(label))
-        })
-        .collect();
+    let regions = regions(shell);
+    let links = |region: &str| -> String {
+        let links = regions.get(region).map(Vec::as_slice).unwrap_or_default();
+        let active = active(links, current);
+        links
+            .iter()
+            .map(|(label, href)| {
+                let class = if Some(href) == active { r#" class="active""# } else { "" };
+                format!(r#"<a href="{}"{class}>{}</a>"#, escape(href), escape(label))
+            })
+            .collect()
+    };
+    let nav = links(runtime::NAV);
+    let footer = links("footer");
+    let footer = if footer.is_empty() { String::new() } else { format!("\n<footer class=\"appos-footer\"><nav>{footer}</nav></footer>") };
+    let body = format!(
+        r#"<header class="appos-topbar"><a class="appos-brand" href="/">AppOS</a><nav>{nav}</nav>{user}</header>
+<main>{main}</main>{footer}"#
+    );
+    document(shell, current, title, head, &body)
+}
+
+/// A full page: the head (the title, the app's icon, the shell's styles
+/// and htmx, then `head`) and `body`. `head` is HTML from the app; if it
+/// has a <title>, that replaces the default `title`.
+pub(crate) fn document(shell: &Shell, current: &str, title: &str, head: &[String], body: &str) -> String {
     // The tab shows the app's icon.svg, unless the app set an icon itself.
     let id = current.trim_start_matches('/').split('/').next().unwrap_or("");
     let has_icon = shell.state.app(id).is_some_and(|a| a.icon.is_some());
@@ -232,8 +253,7 @@ fn layout(shell: &Shell, who: &Who, current: &str, title: &str, head: &[String],
 {head}
 </head>
 <body>
-<header class="appos-topbar"><a class="appos-brand" href="/">AppOS</a><nav>{nav}</nav>{user}</header>
-<main>{main}</main>
+{body}
 </body>
 </html>"#,
         title = if head.iter().any(|h| h.contains("<title")) { String::new() } else { format!("<title>{}</title>\n", escape(title)) },
@@ -249,7 +269,26 @@ pub(crate) fn message(shell: &Shell, who: &Who, status: StatusCode, title: &str,
 
 /// One of the shell's own pages, `main` being its HTML.
 pub(crate) fn page(shell: &Shell, who: &Who, status: StatusCode, title: &str, main: &str) -> Response {
-    (status, Html(layout(shell, who, "", title, &[], main))).into_response()
+    framed(shell, who, status, "", title, &[], main, None)
+}
+
+/// A full page in the shell's frame. If the site has a layout, it also
+/// carries what layout.rs needs to put the page in the layout's frame
+/// instead.
+#[allow(clippy::too_many_arguments)]
+fn framed(shell: &Shell, who: &Who, status: StatusCode, current: &str, title: &str, head: &[String], main: &str, app: Option<&str>) -> Response {
+    let mut resp = (status, Html(layout(shell, who, current, title, head, main))).into_response();
+    if shell.state.layout().is_some() {
+        resp.extensions_mut().insert(crate::layout::Framing {
+            who: who.clone(),
+            current: current.to_string(),
+            title: title.to_string(),
+            head: head.to_vec(),
+            main: main.to_string(),
+            app: app.map(str::to_string),
+        });
+    }
+    resp
 }
 
 /// The right end of the top bar: sign in, or who is signed in and sign out.
@@ -260,17 +299,25 @@ fn user_bar(shell: &Shell, who: &Who, current: &str) -> String {
     }
     match who.identity() {
         Some(id) => format!(
-            r#"<div class="appos-user"><span title="{}">{}</span><form method="post" action="/_auth/sign-out"><button>Sign out</button></form></div>"#,
+            r#"<div class="appos-user"><span title="{}">{}</span><form method="post" action="{SIGN_OUT}"><button>Sign out</button></form></div>"#,
             escape(&id.email),
             escape(&id.name)
         ),
-        None => {
-            let to =
-                if current.is_empty() { String::new() } else { format!("?to={}", form_urlencoded::byte_serialize(current.as_bytes()).collect::<String>()) };
-            format!(r#"<div class="appos-user"><a href="/_auth/sign-in{}">Sign in</a></div>"#, escape(&to))
-        }
+        None => format!(r#"<div class="appos-user"><a href="{}">Sign in</a></div>"#, escape(&sign_in(current))),
     }
 }
+
+/// Where to sign in and come back to `current`.
+pub(crate) fn sign_in(current: &str) -> String {
+    if current.is_empty() {
+        "/_auth/sign-in".into()
+    } else {
+        format!("/_auth/sign-in?to={}", form_urlencoded::byte_serialize(current.as_bytes()).collect::<String>())
+    }
+}
+
+/// Where to POST to sign out.
+pub(crate) const SIGN_OUT: &str = "/_auth/sign-out";
 
 // ---- shell pages -----------------------------------------------------------
 
@@ -278,7 +325,7 @@ fn user_bar(shell: &Shell, who: &Who, current: &str) -> String {
 /// entry.
 async fn home(State(shell): S, who: Who) -> Response {
     let mut apps: Vec<(String, String, bool)> =
-        shell.state.apps().iter().map(|(id, a)| (a.manifest.app.name.clone(), href(id, a.menu.first().map_or("/", |m| &m.path)), a.icon.is_some())).collect();
+        shell.state.apps().iter().map(|(id, a)| (a.manifest.app.name.clone(), href(id, a.menu().next().map_or("/", |m| &m.path)), a.icon.is_some())).collect();
     apps.sort();
     let list: String = if apps.is_empty() {
         r#"<p class="appos-muted">No apps yet.</p>"#.into()
@@ -299,7 +346,7 @@ async fn home(State(shell): S, who: Who) -> Response {
         format!(r#"<div class="appos-apps">{items}</div>"#)
     };
     let main = format!(r#"<div class="appos-page"><h1>Apps</h1>{list}</div>"#);
-    Html(layout(&shell, &who, "/", "Apps", &[], &main)).into_response()
+    framed(&shell, &who, StatusCode::OK, "/", "Apps", &[], &main, None)
 }
 
 /// An app's icon.svg. The document policy also blocks trusted external
@@ -1097,7 +1144,7 @@ async fn run(shell: &Arc<Shell>, who: &Who, app: &LoadedApp, route: &runtime::Ro
     let access = crate::access::of(shell, who, app);
     let started = Instant::now();
     let user = crate::access::user(shell, who);
-    let (result, cost) = runtime::call(app, &route.handler, &request, shell.state.budget(app), access, user, shell.live()).await;
+    let (result, cost) = runtime::call(app, &route.handler, &request, shell.state.budget(app), access, user, shell.live(), None).await;
     drop(permit);
     if cost.sent > 0 {
         shell.outbox.wake();
@@ -1300,17 +1347,7 @@ fn render(shell: &Shell, who: &Who, app_id: &str, title: &str, path: &str, htmx:
         return message(shell, who, StatusCode::INTERNAL_SERVER_ERROR, "App error", "The app set HTML with an invalid name.");
     }
 
-    let body = if htmx {
-        let mut body = String::new();
-        for (name, html) in &page.html {
-            if name == "page" {
-                body.push_str(html);
-            } else {
-                body.push_str(&format!(r#"<div id="{name}" hx-swap-oob="innerHTML">{html}</div>"#));
-            }
-        }
-        body
-    } else {
+    if !htmx {
         if let Some((other, _)) = page.html.iter().find(|(n, _)| n != "page") {
             eprintln!("[{app_id}] set-html {other:?} on a full page; this shell only places \"page\"");
             return message(
@@ -1321,10 +1358,21 @@ fn render(shell: &Shell, who: &Who, app_id: &str, title: &str, path: &str, htmx:
                 &format!("The app set HTML named {other:?}. Full pages only take \"page\"; other names are for htmx requests."),
             );
         }
-        match page.html.iter().find(|(n, _)| n == "page") {
-            Some((_, html)) => layout(shell, who, path, title, &page.head, html),
-            None => String::new(),
+        return match page.html.iter().find(|(n, _)| n == "page") {
+            Some((_, html)) => framed(shell, who, status, path, title, &page.head, html, Some(app_id)),
+            None => (status, [(header::CONTENT_TYPE, "text/html; charset=utf-8")]).into_response(),
+        };
+    }
+    let body = {
+        let mut body = String::new();
+        for (name, html) in &page.html {
+            if name == "page" {
+                body.push_str(html);
+            } else {
+                body.push_str(&format!(r#"<div id="{name}" hx-swap-oob="innerHTML">{html}</div>"#));
+            }
         }
+        body
     };
 
     let mut out = (status, Body::from(body)).into_response();

@@ -6,7 +6,9 @@ the people and agents who build apps. Back to the [README](../README.md).
 An app is a WebAssembly component with two functions ([wit/appos.wit](../wit/appos.wit)):
 
 - `init()` runs once when the shell loads the app. It registers routes
-  (with `:param` segments) and menu entries.
+  (with `:param` segments), menu entries and links in other regions of the
+  site's frame, such as the footer. One app may frame the whole site
+  instead of the shell ([layout.md](layout.md)).
 - `start(handler, request)` runs once per request in a fresh sandbox. Like it
   calls `log` and `kv`, the app builds the page with host calls:
   `page::set-html(name, html)` ("page" is the whole page content),

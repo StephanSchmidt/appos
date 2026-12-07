@@ -66,7 +66,7 @@ use wasmtime::component::types::ComponentFunc;
 use wasmtime::component::{Linker, Val};
 
 use crate::access::Access;
-use crate::runtime::{Ctx, FRAMEWORK, MAX_VALUE, READ, WRITE};
+use crate::runtime::{Ctx, FRAMEWORK, LAYOUT, MAX_VALUE, READ, WRITE};
 use crate::state::Live;
 use crate::wasm_kit::{KitVersion, Slot, WasmKit};
 
@@ -897,10 +897,10 @@ fn check_callers(all: &[Registered]) -> anyhow::Result<()> {
 }
 
 impl Kits {
-    /// The kits every platform has: the shell's own, kv, the user and the
-    /// admin screen.
+    /// The kits every platform has: the shell's own, kv, the user, the
+    /// frame and the admin screen.
     pub fn builtin() -> Kits {
-        let own: [Arc<dyn Kit>; 3] = [Arc::new(Kv), Arc::new(Users), Arc::new(crate::admin::AdminKit)];
+        let own: [Arc<dyn Kit>; 4] = [Arc::new(Kv), Arc::new(Users), Arc::new(Frame), Arc::new(crate::admin::AdminKit)];
         Kits::checked(own.into_iter().map(|kit| Registered::new(kit, true)).collect()).expect("the built-in kits are valid")
     }
 
@@ -1448,6 +1448,34 @@ impl Kit for Users {
     }
 }
 
+/// The frame: the page the site's layout frames (layout.rs), for its
+/// layout handler. The grant is also what registry::set-layout needs.
+struct Frame;
+
+const FRAME: &str = "appos:framework/frame@0.1.0";
+
+impl Kit for Frame {
+    /// Its WIT is the shell's own appos.wit.
+    fn wit(&self) -> Vec<(String, String)> {
+        vec![]
+    }
+
+    fn grants(&self) -> Vec<Grant> {
+        vec![Grant::new(LAYOUT, "Frame every page of the site: registry::set-layout, frame::current", &["appos:framework/frame#current"], READ)]
+    }
+
+    fn link(&self, linker: &mut KitLinker<'_>) -> anyhow::Result<()> {
+        linker.func_in_store(FRAME, "current", |mut s, ()| {
+            Box::pin(async move {
+                match s.data_mut().frame.clone() {
+                    Some(framed) => Ok((framed,)),
+                    None => Err(Error::msg("frame::current is for the layout's handler, while it frames a page")),
+                }
+            })
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use parking_lot::Mutex;
@@ -1547,7 +1575,7 @@ mod tests {
             htmx: false,
             now: "2026-11-18T12:00:00Z".into(),
         };
-        runtime::call(app, handler, &req, Budget::of(&app.manifest, AdminLimits::default()), access, user, Live::default()).await
+        runtime::call(app, handler, &req, Budget::of(&app.manifest, AdminLimits::default()), access, user, Live::default(), None).await
     }
 
     #[tokio::test]
@@ -1680,7 +1708,10 @@ mod tests {
     fn grants_and_functions_are_each_one_kits() {
         let crm = Crm::default();
         let kits = kits(&crm);
-        assert_eq!(kits.names(), ["kv-read", "kv-write", "user-read", "admin-read", "admin-write", "admin-deploy", "admin-off", "leads-read", "leads-write"]);
+        assert_eq!(
+            kits.names(),
+            ["kv-read", "kv-write", "user-read", "layout", "admin-read", "admin-write", "admin-deploy", "admin-off", "leads-read", "leads-write"]
+        );
         assert_eq!(kits.grant_for("acme:crm/leads", "count-leads").map(|g| g.name.as_str()), Some("leads-read"));
         assert!(kits.offers("acme:crm/leads") && kits.offers("appos:framework/kv") && !kits.offers("acme:crm/deals"));
         struct Wit(&'static str);
@@ -1727,10 +1758,10 @@ mod tests {
         assert!(err.contains("a grant names acme:crm/deals, which no kit's WIT has"), "{err}");
 
         // A kit may offer interfaces of several packages, and a package may
-        // be split across kits, as the shell's own is (kv, users).
+        // be split across kits, as the shell's own is (kv, users, frame).
         let kits = kits.with(Two).unwrap();
         let interfaces = kits.interfaces();
-        assert_eq!(interfaces, ["appos:framework/kv", "appos:framework/users", "acme:crm/leads", "acme:a/x", "acme:b/y"]);
+        assert_eq!(interfaces, ["appos:framework/kv", "appos:framework/users", "appos:framework/frame", "acme:crm/leads", "acme:a/x", "acme:b/y"]);
     }
 
     /// Offers acme:a/x and acme:b/y.

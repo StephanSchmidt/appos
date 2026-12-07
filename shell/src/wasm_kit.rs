@@ -903,7 +903,7 @@ mod tests {
             htmx: false,
             now: "2026-11-18T12:00:00Z".into(),
         };
-        runtime::call(app, handler, &req, Budget::of(&app.manifest, AdminLimits::default()), Access::ALL, user, live).await
+        runtime::call(app, handler, &req, Budget::of(&app.manifest, AdminLimits::default()), Access::ALL, user, live, None).await
     }
 
     fn ann() -> User {

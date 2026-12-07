@@ -103,6 +103,17 @@ pub fn of(shell: &Shell, who: &Who, app: &LoadedApp) -> Access {
     policies.current().access(who, &m.app.id, m.app.group.as_deref().unwrap_or("").trim(), &m.capabilities.grant)
 }
 
+/// What the layout's handler may use while it frames a page for `who`
+/// (layout.rs): what the policy lets them use of the app, and always the
+/// grant layout, as the shell starts it, not the visitor.
+pub fn of_layout(shell: &Shell, who: &Who, app: &LoadedApp) -> Access {
+    let access = of(shell, who, app);
+    match app.manifest.capabilities.grant.iter().position(|g| g == crate::runtime::LAYOUT) {
+        Some(bit) => access.with(bit),
+        None => access,
+    }
+}
+
 /// Who is signed in, for kits and apps (kit.rs): the identity, with the
 /// groups the sign-in gave and those policy.csv puts them in.
 pub fn user(shell: &Shell, who: &Who) -> Option<User> {

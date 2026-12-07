@@ -3,5 +3,8 @@
 # An app scores 0 to 100 from its grants together (docs/access.md).
 kv-read = 1
 kv-write = 2
+# Frames every page of the site: its HTML is on every page, and it is told
+# each page's path and title (registry.set-layout, docs/layout.md).
+layout = 6
 # Grants together can be rated higher than each alone, like
 # "crm-read+fetch-post" = 9: an app that can do both can leak the CRM.
