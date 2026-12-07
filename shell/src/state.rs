@@ -68,6 +68,27 @@ impl Live {
         !self.off.read().contains(id) && self.waits(&app).is_none()
     }
 
+    /// The links of the apps that serve, by region, as (label, href): the
+    /// apps in the order of their ids, each app's links in the order it
+    /// added them. "nav", the menu, is always there. An app turned off, or
+    /// waiting for a kit, has none.
+    pub fn regions(&self) -> BTreeMap<String, Vec<(String, String)>> {
+        let apps = self.apps.read().clone();
+        let mut regions = BTreeMap::from([(crate::runtime::NAV.to_string(), vec![])]);
+        for (id, app) in apps.iter().filter(|(id, _)| self.serves(id)) {
+            for link in &app.links {
+                regions.entry(link.region.clone()).or_insert_with(Vec::new).push((link.label.clone(), crate::web::href(id, &link.path)));
+            }
+        }
+        regions
+    }
+
+    /// Whether an app that serves offers `feature` (app.toml's features).
+    pub fn available(&self, feature: &str) -> bool {
+        let apps = self.apps.read().clone();
+        apps.iter().any(|(id, app)| app.manifest.app.features.iter().any(|f| f == feature) && self.serves(id))
+    }
+
     /// The kit `app` waits for, if one it uses (or one they use) doesn't
     /// serve: a Wasm kit not loaded or off, a Rust kit that isn't up.
     pub fn waits(&self, app: &LoadedApp) -> Option<String> {

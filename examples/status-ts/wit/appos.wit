@@ -42,8 +42,16 @@ interface types {
     }
 }
 
-/// Only callable during `init`.
+/// What an app adds to the site, during `init`; and the links all apps
+/// added, while handling a request (`links`).
 interface registry {
+    /// A link as `links` gives it.
+    record link {
+        label: string,
+        /// Where it goes on the site, e.g. "/sign-up".
+        href: string,
+    }
+
     /// `path` is below the app's base; `:name` segments become params.
     add-route: func(method: string, path: string, handler: string);
     /// A menu entry: a link in the region "nav".
@@ -60,6 +68,24 @@ interface registry {
     /// naming the tab instead of the page's). Once per app,
     /// with the grant `layout`; one app on the site at a time.
     set-layout: func(handler: string);
+    /// The links in `region` of the apps that serve (loaded and turned on),
+    /// in the order of the apps' ids, each app's in the order it added
+    /// them; none if no app that serves added one. Only callable while
+    /// handling a request, as apps are deployed and turned off meanwhile.
+    links: func(region: string) -> list<link>;
+}
+
+/// What the site offers, by name: an app offers a feature by naming it in
+/// app.toml (`[app] features = ["sign-up"]`), and it is there while that
+/// app serves. Another app shows what goes with it only then, instead of a
+/// feature flag: turning the app off or on in the admin screen is the
+/// switch. A feature says that something is there; where it is shown is a
+/// region's (registry.links).
+interface features {
+    /// Whether an app that serves (loaded and turned on) offers the
+    /// feature `name`, like "sign-up". Only callable while handling a
+    /// request.
+    available: func(name: string) -> bool;
 }
 
 /// The page a layout frames. Only in the layout's handler (see
@@ -191,6 +217,7 @@ interface handler {
 
 world app {
     import registry;
+    import features;
     import page;
     import log;
     import kv;

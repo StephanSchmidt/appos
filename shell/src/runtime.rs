@@ -46,7 +46,7 @@ wasmtime::component::bindgen!({
 });
 
 pub use appos::framework::frame;
-use appos::framework::{log, page, registry, types};
+use appos::framework::{features, log, page, registry, types};
 pub use types::Request;
 
 /// Instructions one request may execute.
@@ -136,7 +136,7 @@ pub const MAX_DEPTH: u32 = 4;
 
 pub(crate) const FRAMEWORK: &str = "appos:framework/";
 /// Interfaces every app may import without a grant.
-pub(crate) const ALWAYS: &[&str] = &["types", "registry", "log", "page", "handler"];
+pub(crate) const ALWAYS: &[&str] = &["types", "registry", "features", "log", "page", "handler"];
 /// WASI interfaces apps may import. They are backed by an empty context.
 pub(crate) const ALLOWED_WASI: &[&str] = &["wasi:io/", "wasi:clocks/", "wasi:random/", "wasi:cli/"];
 
@@ -489,6 +489,7 @@ pub async fn load(engine: &Engine, db: Db, kits: &Kits, app: &Checked, data: &Pa
     wasmtime_wasi::p2::add_to_linker_async(&mut linker)?;
     types::add_to_linker::<Ctx, HasSelf<Ctx>>(&mut linker, |c| c)?;
     registry::add_to_linker::<Ctx, HasSelf<Ctx>>(&mut linker, |c| c)?;
+    features::add_to_linker::<Ctx, HasSelf<Ctx>>(&mut linker, |c| c)?;
     log::add_to_linker::<Ctx, HasSelf<Ctx>>(&mut linker, |c| c)?;
     page::add_to_linker::<Ctx, HasSelf<Ctx>>(&mut linker, |c| c)?;
     if manifest.is_kit() {
@@ -940,6 +941,15 @@ impl Ctx {
         Ok(())
     }
 
+    /// What is live, for a call that asks about the other apps: only while
+    /// handling a request, as in init they are still loading.
+    fn serving(&self, what: &str) -> wasmtime::Result<Live> {
+        match (&self.phase, &self.context) {
+            (Phase::Start { .. }, Some(cx)) => Ok(cx.live().clone()),
+            _ => Err(wasmtime::format_err!("{what} can only be called while handling a request")),
+        }
+    }
+
     fn in_init(&self, what: &str) -> wasmtime::Result<()> {
         match self.phase {
             Phase::Init { .. } => Ok(()),
@@ -1027,6 +1037,20 @@ impl registry::Host for Ctx {
             *layout = Some(handler);
         }
         Ok(())
+    }
+
+    fn links(&mut self, region: String) -> wasmtime::Result<Vec<registry::Link>> {
+        valid_region(&region)?;
+        let mut regions = self.serving("registry::links")?.regions();
+        let links = regions.remove(&region).unwrap_or_default();
+        Ok(links.into_iter().map(|(label, href)| registry::Link { label, href }).collect())
+    }
+}
+
+impl features::Host for Ctx {
+    fn available(&mut self, name: String) -> wasmtime::Result<bool> {
+        crate::manifest::validate_feature_name(&name).map_err(|e| wasmtime::format_err!("features::available: {e}"))?;
+        Ok(self.serving("features::available")?.available(&name))
     }
 }
 

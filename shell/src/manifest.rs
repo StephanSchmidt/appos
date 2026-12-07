@@ -59,6 +59,10 @@ pub struct AppInfo {
     /// The component, relative to the manifest.
     #[serde(default = "default_wasm")]
     pub wasm: PathBuf,
+    /// What the app offers the site by name, like "sign-up": while it
+    /// serves, features::available(name) is true for every app.
+    #[serde(default)]
+    pub features: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -91,6 +95,20 @@ pub const KIT_TOML: &str = "kit.toml";
 pub const MAX_GRANTS: usize = 64;
 /// Bytes of a grant's name.
 const MAX_GRANT_NAME: usize = 60;
+
+/// Features one app may offer.
+pub const MAX_FEATURES: usize = 16;
+/// Bytes of a feature's name.
+const MAX_FEATURE_NAME: usize = 60;
+
+/// A feature's name, as app.toml offers it and features::available asks
+/// for it: lowercase letters, digits and dashes, like "sign-up".
+pub fn validate_feature_name(name: &str) -> Result<(), String> {
+    let ok = name.len() <= MAX_FEATURE_NAME
+        && name.starts_with(|c: char| c.is_ascii_lowercase())
+        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    if ok { Ok(()) } else { Err(format!("feature {name:?}: lowercase letters, digits and -, starting with a letter, up to {MAX_FEATURE_NAME}")) }
+}
 
 /// A grant's name, as kits offer it and app.toml asks for it: lowercase
 /// letters, digits and dashes, like "kv-read". The kits say which exist
@@ -372,6 +390,12 @@ impl Manifest {
         if self.capabilities.grant.len() > MAX_GRANTS {
             return Err(format!("[capabilities] grant: at most {MAX_GRANTS} grants"));
         }
+        for f in &self.app.features {
+            validate_feature_name(f).map_err(|e| format!("[app] features: {e}"))?;
+        }
+        if self.app.features.len() > MAX_FEATURES {
+            return Err(format!("[app] features: at most {MAX_FEATURES}"));
+        }
         Ok(())
     }
 
@@ -528,6 +552,18 @@ mod tests {
             Risk::parse("kv-fly = 2").unwrap().check(&crate::kit::Kits::builtin()).unwrap_err().to_string().contains("the kv- grants are kv-read, kv-write")
         );
         assert!(Risk::parse("score-read = 4").unwrap().check(&crate::kit::Kits::builtin()).is_ok(), "a Wasm kit's grant may come later");
+    }
+
+    #[test]
+    fn an_app_offers_features_by_name() {
+        let with = |features: &str| Manifest::parse(&format!("[app]\nid = 'a'\nname = 'A'\nversion = '1'\nfeatures = [{features}]"));
+        assert_eq!(with("'sign-up', 'newsletter2'").unwrap().app.features, ["sign-up", "newsletter2"]);
+        assert!(app("").app.features.is_empty(), "none unless named");
+        for bad in ["'Sign-Up'", "'sign up'", "''", "'-up'", "'2fa'"] {
+            assert!(with(bad).unwrap_err().to_string().contains("[app] features: feature"), "{bad}");
+        }
+        let many = (0..=MAX_FEATURES).map(|i| format!("'f{i}'")).collect::<Vec<_>>().join(", ");
+        assert!(with(&many).unwrap_err().to_string().contains("at most"));
     }
 
     #[test]

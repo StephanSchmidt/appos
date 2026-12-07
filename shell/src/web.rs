@@ -180,21 +180,13 @@ pub fn escape(s: &str) -> String {
 // ---- layout ----------------------------------------------------------------
 
 /// Where a link's `path` of app `id` is.
-fn href(id: &str, path: &str) -> String {
+pub(crate) fn href(id: &str, path: &str) -> String {
     if path == "/" { format!("/{id}") } else { format!("/{id}{path}") }
 }
 
-/// Every app's links, by region, as (label, href): the apps in the order
-/// of their ids, each app's links in the order it added them. "nav", the
-/// menu, is always there.
+/// The links of the apps that serve, by region (`Live::regions`).
 pub(crate) fn regions(shell: &Shell) -> BTreeMap<String, Vec<(String, String)>> {
-    let mut regions = BTreeMap::from([(runtime::NAV.to_string(), vec![])]);
-    for (id, app) in shell.state.apps() {
-        for link in &app.links {
-            regions.entry(link.region.clone()).or_insert_with(Vec::new).push((link.label.clone(), href(&id, &link.path)));
-        }
-    }
-    regions
+    shell.state.live(None).regions()
 }
 
 /// The menu entry the page at `current` is under: of /survey and
@@ -1454,6 +1446,36 @@ mod tests {
 
         shell.state.turn("start", false, Actor::Cli, None, None).await.unwrap();
         assert!(page_at(&site, "/").await.1.contains("<h1>Apps</h1>"), "turned off, the list again");
+    }
+
+    #[tokio::test]
+    async fn an_app_sees_the_features_and_links_of_the_apps_that_serve() {
+        use crate::testing::features_bundle;
+        let dir = tempfile::tempdir().unwrap();
+        let shell = crate::testing::shell(dir.path().to_path_buf());
+        let deploy = |bundle: crate::bundle::Bundle| {
+            let shell = shell.clone();
+            async move { crate::deploy::deploy(&shell, &bundle.pack().unwrap(), Actor::Cli).await.map(|_| ()) }
+        };
+        let site = router(shell.clone());
+        let sign_up = || regions(&shell).remove("sign-up");
+        deploy(features_bundle("asker", false)).await.unwrap();
+        let (status, html) = page_at(&site, "/asker").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains("MISSING") && !html.contains("/joining"), "nobody offers it: {html}");
+
+        deploy(features_bundle("joining", true)).await.unwrap();
+        let html = page_at(&site, "/asker").await.1;
+        assert!(html.contains("AVAILABLE") && html.contains("/joining"), "{html}");
+        assert_eq!(sign_up(), Some(vec![("Join".to_string(), "/joining".to_string())]));
+
+        shell.state.turn("joining", false, Actor::Cli, None, None).await.unwrap();
+        let html = page_at(&site, "/asker").await.1;
+        assert!(html.contains("MISSING") && !html.contains("/joining"), "turned off, it offers nothing: {html}");
+        assert_eq!(sign_up(), None, "nor do its links show");
+
+        shell.state.turn("joining", true, Actor::Cli, None, None).await.unwrap();
+        assert!(page_at(&site, "/asker").await.1.contains("AVAILABLE"), "on again");
     }
 
     #[tokio::test]

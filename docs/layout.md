@@ -22,11 +22,41 @@ registry::add_link("footer", "Imprint", "/imprint");    // region "footer"
 ```
 
 A region's name is the app's choice: lowercase letters, digits and `-`. The
-frame decides which regions it shows and where. The shell's frame shows
+frame decides which regions it shows and where; any app can read a region
+while handling a request (`registry::links`). An app turned off has no
+links in any region. The shell's frame shows
 "nav" and "footer"; a layout may show more, such as a "help" region in its
 header. Links come in the order of the apps' ids, each app's in the order
 it added them. A link is marked active when the page shown is its own or
 one below it, and only the most specific one is.
+
+## Features instead of feature flags
+
+An app offers the site something by name in its `app.toml`, and every app
+can ask whether it is there:
+
+```toml
+[app]
+id = "sign-up"
+features = ["sign-up"]
+```
+
+```rust
+if features::available("sign-up") {
+    for link in registry::links("sign-up") { /* a button: link.label → link.href */ }
+}
+```
+
+`features::available` is true while an app that offers the feature is
+deployed and turned on; turning it off or on in the admin screen is the
+switch, where a feature flag would be. Where to link, the app that offers
+it says, with a link in a region (`registry::add_link("sign-up", "Sign
+up", "/")` in its `init`); `registry::links` gives the links of the apps
+that serve, and a turned-off app's links are in no region, the frame's
+included. A feature says that something is there, a region where it is
+linked: one name for each meaning, so that people and agents writing apps
+never pick between two that mean nearly the same. Both calls work only
+while handling a request; in `init` the other apps are still loading.
 
 ## A layout app
 

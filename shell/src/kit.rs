@@ -178,6 +178,12 @@ impl Context {
         self.0.live.serves(app)
     }
 
+    /// What is live: the apps that serve, for registry::links and
+    /// features::available.
+    pub(crate) fn live(&self) -> &Live {
+        &self.0.live
+    }
+
     /// The shell and who asked, for the pages of its own kits (AdminKit).
     pub(crate) fn own(&self) -> Option<(Arc<crate::shell::Shell>, &crate::auth::Who)> {
         let own = self.0.own.as_ref()?;

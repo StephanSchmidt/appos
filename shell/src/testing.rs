@@ -98,6 +98,22 @@ pub fn app_bundle(id: &str, grants: &str) -> Bundle {
     }
 }
 
+/// testing-features.wat's app as `id`: GET / says whether the feature
+/// "sign-up" is available, and adds the first link in the region "sign-up"
+/// to <head>. With `offers`, it offers "sign-up" (app.toml) and adds a link
+/// to its page there.
+pub fn features_bundle(id: &str, offers: bool) -> Bundle {
+    let wat: String = include_str!("testing-features.wat").split_inclusive('\n').filter(|line| offers || !line.contains(";; OFFER")).collect();
+    let features = if offers { "features = ['sign-up']\n" } else { "" };
+    Bundle {
+        manifest: format!("[app]\nid = '{id}'\nname = 'App {id}'\nversion = '1'\nowner = 'Tests'\ngroup = 'Tests'\n{features}"),
+        wasm: wat.into_bytes(),
+        icon: None,
+        deps: None,
+        kit: None,
+    }
+}
+
 /// The line of testing-layout.wat's init that names the layout handler.
 pub const SET_LAYOUT: &str = "      i32.const 29 i32.const 6 call $layout ;; SET-LAYOUT\n";
 

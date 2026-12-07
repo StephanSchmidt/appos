@@ -17,6 +17,9 @@ An app is a WebAssembly component with two functions ([wit/appos.wit](../wit/app
   there and is unloaded, and the shell sends the result to the browser.
   - For htmx requests, every other name replaces the content of the element
     with that id.
+  - While handling a request it may ask about the other apps: whether one
+    offers a feature (`features::available`) and their links in a region
+    (`registry::links`), of the apps that serve only ([layout.md](layout.md#features-instead-of-feature-flags)).
 
 `{% block name %}` doubles as the fragment `name`: list it in
 `#[template(..., blocks = ["name"])]` and render it with `t.as_name()`, so one
@@ -41,6 +44,9 @@ wasm = "target/wasm32-wasip2/release/events.wasm"
 [capabilities]
 grant = ["kv-read", "kv-write"]
 ```
+
+`features = ["sign-up"]` under `[app]` says what the app offers the site
+by name ([layout.md](layout.md#features-instead-of-feature-flags)).
 
 There is no SDK crate: bindings are generated in each app from its `wit/`,
 and the helpers (routes and modules, the request's time and dates, kv with

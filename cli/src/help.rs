@@ -73,7 +73,7 @@ change as it grows.
 
 Each section also prints on its own: appos guide <section>, one of files,
 lifecycle, request, page, templates, htmx, forms, storage, users, errors,
-styles, layout, rules, git, dev, testing, typescript, java, kits.
+styles, layout, features, rules, git, dev, testing, typescript, java, kits.
 
 FILES (as appos new creates them)
   app.toml             id, name, version, owner (who to ask about the app,
@@ -81,7 +81,8 @@ FILES (as appos new creates them)
                        it belongs to, like "Marketing"; a deploy needs both),
                        the .wasm path, the capabilities the app is granted,
                        and [[data]]: what data it keeps, where and why
-                       (appos deploy --help)
+                       (appos deploy --help); features: what it offers
+                       the site by name (FEATURES)
   Cargo.toml           a normal Rust crate. Add crates that build for
                        wasm32-wasip2 (pure Rust, no networking or files).
                        serde, serde_json, thiserror and uuid are already
@@ -352,6 +353,22 @@ LAYOUT
   name, a status, a redirect, a panic) and the page shows in the shell's
   frame. One app frames the site at a time: a deploy of a second one is
   refused.
+
+FEATURES
+  Instead of a feature flag, an app: what it offers is there while it
+  serves, and turning it off or on in the admin screen is the switch. An
+  app offers a feature by naming it in app.toml, under [app]:
+      features = ["sign-up"]
+  Any app asks, while handling a request:
+      if features::available("sign-up") { ... }
+  It is true while an app that offers it is deployed and turned on. Where
+  to link, the app that offers it says, with a link in a region in init():
+      registry::add_link("sign-up", "Sign up", "/");
+  and the app that shows it gets those links, of the apps that serve only:
+      registry::links("sign-up")    // (label, href), none if no app serves
+  A feature says that something is there, a region where it is linked:
+  ask features::available whether, registry::links where. Names are
+  lowercase letters, digits and -.
 
 RULES
   - No JavaScript of your own: the shell's Content Security Policy blocks
@@ -884,8 +901,8 @@ const HELP_GUIDE: &str = "appos guide [section]
 
 Prints how apps work: routes, the page, htmx, storage, styles, rules.
 With a section, only that one: files, lifecycle, request, page, templates,
-htmx, forms, storage, users, errors, styles, layout, rules, git, dev,
-testing, typescript, java, kits.
+htmx, forms, storage, users, errors, styles, layout, features, rules, git,
+dev, testing, typescript, java, kits.
 ";
 
 /// A command's help, for `appos <command> --help`.
@@ -928,6 +945,7 @@ const SECTIONS: &[(&str, &str)] = &[
     ("errors", "ERRORS"),
     ("styles", "STYLES"),
     ("layout", "LAYOUT"),
+    ("features", "FEATURES"),
     ("rules", "RULES"),
     ("git", "GIT"),
     ("dev", "LOCAL DEVELOPMENT"),

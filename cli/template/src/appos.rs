@@ -7,7 +7,10 @@
 //! An app has two functions. `init` runs once and registers its modules'
 //! routes and menu entries (`register(MODULES)`), and links in other
 //! regions of the site's frame, such as the footer
-//! (`registry::add_link("footer", "Imprint", "/imprint")`). `start` runs
+//! (`registry::add_link("footer", "Imprint", "/imprint")`); while handling
+//! a request, `registry::links(region)` gives the links of the apps that
+//! serve, and `features::available(name)` whether one offers a feature
+//! (app.toml's `features`). `start` runs
 //! per request (`dispatch(MODULES, ...)`): it sets named HTML with
 //! `page::set_html` ("page" for the whole page, any other name for an htmx
 //! update of the element with that id) and calls `page::done()`.
@@ -30,6 +33,10 @@ wit_bindgen::generate!({
     generate_all,
 });
 
+/// What the site offers: `features::available("sign-up")` is true while an
+/// app that names "sign-up" in its app.toml's features serves.
+#[allow(unused_imports)]
+pub use self::appos::framework::features;
 /// The page a layout frames: `frame::current()`, with the grant layout, in
 /// the handler `registry::set_layout` named.
 #[allow(unused_imports)]

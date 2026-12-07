@@ -178,7 +178,7 @@ pub(crate) fn manifest(text: &str) -> anyhow::Result<Manifest> {
     let About { id, name, version, owner, group, wasm, wit, commands, fake } = toml.kit;
     let offers = Offers { grants, commands, wit, fake, hosts, config: toml.config, config_env: toml.config_env };
     Ok(Manifest {
-        app: AppInfo { id, name, version, owner, group, wasm },
+        app: AppInfo { id, name, version, owner, group, wasm, features: vec![] },
         capabilities: toml.capabilities,
         limits: toml.limits,
         data: vec![],
