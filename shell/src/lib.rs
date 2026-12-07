@@ -32,11 +32,23 @@ mod web;
 
 pub use manifest::{APP_TOML, KIT_TOML, Manifest, Risk, validate_app_id, validate_grant_name};
 
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::watch;
 
 // Native status messages are logs; closed output pipes must not stop the server.
 use crate::{terminal_errorln as eprintln, terminal_logln as println};
+
+/// How long open requests get to finish once the shell is told to stop;
+/// then it exits, and cuts the streams still open.
+const STOP_TIME: Duration = Duration::from_secs(10);
+
+/// The site's listener when systemd passes it (socket activation), as
+/// messages name it.
+const SYSTEMD_SOCKET: &str = "the socket from systemd";
 
 pub struct Options {
     pub addr: String,
@@ -237,8 +249,12 @@ pub async fn serve(opts: Options) -> anyhow::Result<()> {
     Platform::new().serve(opts).await
 }
 
+/// Serves until SIGTERM or SIGINT, then stops (`with_grace`). The site
+/// listens on the socket systemd passes (socket activation), or else on
+/// `opts.addr`; systemd hears when the shell is ready and when it stops.
 async fn serve_with(mut opts: Options, kits: kit::Kits) -> anyhow::Result<()> {
-    check_auth(&opts)?;
+    let inherited = systemd_socket()?;
+    check_auth(&opts, inherited.is_some())?;
     opts.risk.check(&kits)?;
     let engine = runtime::engine()?;
     let db = tx::open_db(&opts.data.join("appos.db"))?;
@@ -257,7 +273,12 @@ async fn serve_with(mut opts: Options, kits: kit::Kits) -> anyhow::Result<()> {
         Err(e) => eprintln!("could not keep the risk levels: {e:#}"),
     }
 
-    let origin = opts.origin.clone().unwrap_or_else(|| format!("http://{}", opts.addr));
+    // Where the site listens, for the origin and auth.toml's check.
+    let (site, checked) = match &inherited {
+        Some(socket) => (socket.local_addr()?.to_string(), SYSTEMD_SOCKET.to_string()),
+        None => (opts.addr.clone(), opts.addr.clone()),
+    };
+    let origin = opts.origin.clone().unwrap_or_else(|| format!("http://{site}"));
     match (opts.no_auth, opts.dev_sign_in) {
         (true, true) => println!("no policy: anyone may do anything. Anonymous until you sign in, as a test user or anyone: {origin}/_auth/sign-in"),
         (true, false) => println!("--no-auth: no sign-in and no policy; anyone may do anything, on the admin screen and the platform API too"),
@@ -266,7 +287,7 @@ async fn serve_with(mut opts: Options, kits: kit::Kits) -> anyhow::Result<()> {
     // Neither --auth nor --no-auth: the token sign-in (auth/token.rs).
     let token = (opts.auth.is_none() && !opts.no_auth).then(|| auth::session::random(24));
     let auth = match (&opts.auth, &token) {
-        (Some(path), _) => Some(auth::Auth::load(path, &origin, &opts.data, &opts.addr)?),
+        (Some(path), _) => Some(auth::Auth::load(path, &origin, &opts.data, &checked)?),
         (None, Some(secret)) => Some(auth::Auth::token(secret.clone(), &origin, &opts.data)?),
         (None, None) if opts.dev_sign_in => Some(auth::Auth::dev(&origin, &opts.data)?),
         (None, None) => None,
@@ -312,7 +333,7 @@ async fn serve_with(mut opts: Options, kits: kit::Kits) -> anyhow::Result<()> {
         });
     }
 
-    let listener = tokio::net::TcpListener::bind(&opts.addr).await?;
+    let listener = listen(&opts.addr, inherited).await?;
     println!("AppOS shell on {origin}");
     let connect = |url: &str| {
         println!("platform API on {url}/_platform (connect: appos login {url}), admin screen on {url}/admin");
@@ -324,29 +345,132 @@ async fn serve_with(mut opts: Options, kits: kit::Kits) -> anyhow::Result<()> {
     if let (Some(secret), false) = (&token, opts.platform_api) {
         println!("sign in as {}, who may do everything: {origin}/_auth/sign-in?token={secret}", auth::token::EMAIL);
     }
-    match (&opts.platform_addr, opts.platform_api) {
-        (_, false) => axum::serve(listener, with_peer(web::router(shell))).await?,
-        (None, true) => {
-            connect(&origin);
-            axum::serve(listener, with_peer(web::router(shell.clone()).merge(web::platform_router(shell, None)))).await?;
+    let stop = stop_on_signals();
+    let serving = {
+        let stop = stop.clone();
+        async move {
+            match (&opts.platform_addr, opts.platform_api) {
+                (_, false) => {
+                    ready();
+                    serve_until(listener, web::router(shell), stop.clone()).await
+                }
+                (None, true) => {
+                    connect(&origin);
+                    ready();
+                    serve_until(listener, web::router(shell.clone()).merge(web::platform_router(shell, None)), stop.clone()).await
+                }
+                (Some(addr), true) => {
+                    let platform = tokio::net::TcpListener::bind(addr).await?;
+                    connect(&format!("http://{addr}"));
+                    ready();
+                    let site = serve_until(listener, web::router(shell.clone()), stop.clone());
+                    let api = serve_until(platform, web::platform_router(shell, Some(&format!("http://{addr}"))), stop.clone());
+                    tokio::try_join!(site, api).map(|_| ())
+                }
+            }
         }
-        (Some(addr), true) => {
-            let platform = tokio::net::TcpListener::bind(addr).await?;
-            connect(&format!("http://{addr}"));
-            let site = axum::serve(listener, with_peer(web::router(shell.clone())));
-            let api = axum::serve(platform, with_peer(web::platform_router(shell, Some(&format!("http://{addr}")))));
-            tokio::try_join!(async { site.await }, async { api.await })?;
-        }
-    }
+    };
+    with_grace(serving, stop, STOP_TIME).await
+}
+
+/// The socket systemd passes with socket activation (LISTEN_FDS): the
+/// first one, a TCP socket. None without systemd.
+fn systemd_socket() -> anyhow::Result<Option<std::net::TcpListener>> {
+    listenfd::ListenFd::from_env().take_tcp_listener(0).map_err(|e| anyhow::anyhow!("{SYSTEMD_SOCKET} (LISTEN_FDS): {e}"))
+}
+
+/// The site's listener: the socket systemd passed, or else a new one on
+/// `addr`.
+async fn listen(addr: &str, inherited: Option<std::net::TcpListener>) -> anyhow::Result<tokio::net::TcpListener> {
+    let Some(socket) = inherited else { return Ok(tokio::net::TcpListener::bind(addr).await?) };
+    socket.set_nonblocking(true)?;
+    let socket = tokio::net::TcpListener::from_std(socket)?;
+    println!("the site listens on {SYSTEMD_SOCKET}, {}, not on --addr", socket.local_addr()?);
+    Ok(socket)
+}
+
+/// Serves `router` on `listener` until `stop` turns true; then it takes
+/// no new connections and waits for the open requests to finish.
+async fn serve_until(listener: tokio::net::TcpListener, router: axum::Router, stop: watch::Receiver<bool>) -> anyhow::Result<()> {
+    axum::serve(listener, with_peer(router)).with_graceful_shutdown(stopped(stop)).await?;
     Ok(())
 }
 
+/// Runs until `serving` ends, or until `grace` after `stop` turned true:
+/// then what is still open, like a stream, is cut.
+async fn with_grace(serving: impl Future<Output = anyhow::Result<()>>, stop: watch::Receiver<bool>, grace: Duration) -> anyhow::Result<()> {
+    // The last lines go out at once: the log's queue may not get to them
+    // before the process exits.
+    tokio::select! {
+        served = serving => served?,
+        () = async { stopped(stop).await; tokio::time::sleep(grace).await } => {
+            crate::terminal_println!("stopped after {} s, cutting what was still open", grace.as_secs());
+            return Ok(());
+        }
+    }
+    crate::terminal_println!("stopped");
+    Ok(())
+}
+
+/// Ends once `stop` is true.
+async fn stopped(mut stop: watch::Receiver<bool>) {
+    let _ = stop.wait_for(|stop| *stop).await;
+}
+
+/// Turns true on SIGTERM, as systemd stops a service, or SIGINT (Ctrl-C),
+/// and tells systemd the shell stops.
+fn stop_on_signals() -> watch::Receiver<bool> {
+    let (tx, rx) = watch::channel(false);
+    tokio::spawn(async move {
+        stop_signal().await;
+        println!("stopping: open requests get {} s to finish", STOP_TIME.as_secs());
+        #[cfg(unix)]
+        let _ = sd_notify::notify(&[sd_notify::NotifyState::Stopping]);
+        let _ = tx.send(true);
+        // Kept, so `stop` stays true.
+        std::future::pending::<()>().await
+    });
+    rx
+}
+
+/// SIGTERM or SIGINT; Ctrl-C where there are no signals.
+async fn stop_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match (signal(SignalKind::terminate()), signal(SignalKind::interrupt())) {
+            (Ok(mut term), Ok(mut int)) => tokio::select! {
+                _ = term.recv() => {}
+                _ = int.recv() => {}
+            },
+            (Err(e), _) | (_, Err(e)) => {
+                eprintln!("no graceful stop: could not listen for SIGTERM and SIGINT: {e}");
+                std::future::pending::<()>().await
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await
+        }
+    }
+}
+
+/// Tells systemd the site serves (Type=notify): its listeners take
+/// connections. Nothing without systemd.
+fn ready() {
+    #[cfg(unix)]
+    let _ = sd_notify::notify(&[sd_notify::NotifyState::Ready]);
+}
+
 /// Safe unless told otherwise: sign-in and a policy, the token sign-in
-/// (neither given), or `--no-auth` and neither.
-fn check_auth(opts: &Options) -> anyhow::Result<()> {
+/// (neither given), or `--no-auth` and neither. `inherited`: the site is
+/// on the socket from systemd, not `opts.addr`.
+fn check_auth(opts: &Options, inherited: bool) -> anyhow::Result<()> {
     match (opts.no_auth, opts.auth.is_some(), opts.policy.is_some()) {
         (false, true, true) | (true, false, false) => Ok(()),
-        (false, false, false) => only_here(opts),
+        (false, false, false) => only_here(opts, inherited),
         (true, ..) => anyhow::bail!("--no-auth means no sign-in and no policy: drop --auth and --policy, or --no-auth"),
         (false, true, false) => {
             anyhow::bail!("--auth needs --policy policy.csv: without one, anyone may do anything, on the admin screen and the platform API too")
@@ -357,10 +481,12 @@ fn check_auth(opts: &Options) -> anyhow::Result<()> {
 
 /// The token sign-in prints its link to whoever starts the shell: only for
 /// a shell on this machine, never one other machines reach, by its address
-/// or through a proxy (`--origin`).
-fn only_here(opts: &Options) -> anyhow::Result<()> {
-    let addrs = std::iter::once(&opts.addr).chain(&opts.platform_addr);
-    let reached = addrs.map(|a| (a.as_str(), auth::is_loopback(a))).chain(opts.origin.as_deref().map(|o| (o, local_origin(o))));
+/// or through a proxy (`--origin`). A socket from systemd counts as
+/// reached from other machines.
+fn only_here(opts: &Options, inherited: bool) -> anyhow::Result<()> {
+    let site = if inherited { (SYSTEMD_SOCKET, false) } else { (opts.addr.as_str(), auth::is_loopback(&opts.addr)) };
+    let platform = opts.platform_addr.iter().map(|a| (a.as_str(), auth::is_loopback(a)));
+    let reached = std::iter::once(site).chain(platform).chain(opts.origin.as_deref().map(|o| (o, local_origin(o))));
     match reached.into_iter().find(|(_, local)| !local) {
         Some((place, _)) => anyhow::bail!(
             "{place} is reached from other machines: give --auth auth.toml --policy policy.csv (how people sign in, who may do what), or --no-auth to run it open. Without them the shell runs on this machine only, signed in with a link it prints"
@@ -399,11 +525,11 @@ mod check_auth_tests {
             no_auth,
             dev_sign_in: false,
         };
-        assert!(check_auth(&opts(true, true, false)).is_ok());
-        assert!(check_auth(&opts(false, false, true)).is_ok());
-        assert!(check_auth(&opts(false, false, false)).is_ok(), "the token sign-in");
+        assert!(check_auth(&opts(true, true, false), false).is_ok());
+        assert!(check_auth(&opts(false, false, true), false).is_ok());
+        assert!(check_auth(&opts(false, false, false), false).is_ok(), "the token sign-in");
         for (auth, policy, no_auth) in [(true, false, false), (false, true, false), (true, true, true), (true, false, true)] {
-            assert!(check_auth(&opts(auth, policy, no_auth)).is_err(), "auth {auth}, policy {policy}, --no-auth {no_auth}");
+            assert!(check_auth(&opts(auth, policy, no_auth), false).is_err(), "auth {auth}, policy {policy}, --no-auth {no_auth}");
         }
     }
 
@@ -429,16 +555,98 @@ mod check_auth_tests {
             dev_sign_in: false,
         };
         for ok in [opts("127.0.0.1:8080", None, None), opts("localhost:8080", Some("[::1]:9090"), Some("http://localhost:8080"))] {
-            assert!(check_auth(&ok).is_ok());
+            assert!(check_auth(&ok, false).is_ok());
         }
         for (bad, place) in [
             (opts("0.0.0.0:8080", None, None), "0.0.0.0:8080"),
             (opts("127.0.0.1:8080", Some("10.0.0.5:9090"), None), "10.0.0.5:9090"),
             (opts("127.0.0.1:8080", None, Some("https://apps.acme.com")), "https://apps.acme.com"),
         ] {
-            let err = check_auth(&bad).unwrap_err().to_string();
+            let err = check_auth(&bad, false).unwrap_err().to_string();
             assert!(err.starts_with(place) && err.contains("--no-auth"), "{err}");
         }
-        assert!(check_auth(&Options { no_auth: true, ..opts("0.0.0.0:8080", None, None) }).is_ok(), "open, when asked for");
+        assert!(check_auth(&Options { no_auth: true, ..opts("0.0.0.0:8080", None, None) }, false).is_ok(), "open, when asked for");
+
+        // A socket from systemd may be on any address: other machines reach it.
+        let err = check_auth(&opts("127.0.0.1:8080", None, None), true).unwrap_err().to_string();
+        assert!(err.starts_with("the socket from systemd is reached from other machines") && err.contains("--no-auth"), "{err}");
+        assert!(check_auth(&Options { no_auth: true, ..opts("127.0.0.1:8080", None, None) }, true).is_ok());
+        let signed_in = Options { auth: Some("auth.toml".into()), policy: Some("policy.csv".into()), ..opts("127.0.0.1:8080", None, None) };
+        assert!(check_auth(&signed_in, true).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod listener_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn the_site_takes_the_socket_systemd_passes_else_binds_its_address() {
+        let passed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = passed.local_addr().unwrap();
+        let listener = listen("127.0.0.1:1", Some(passed)).await.unwrap();
+        assert_eq!(listener.local_addr().unwrap(), addr, "the socket passed, not --addr");
+        let (_client, accepted) = tokio::join!(tokio::net::TcpStream::connect(addr), listener.accept());
+        assert!(accepted.is_ok(), "it takes connections");
+
+        let bound = listen("127.0.0.1:0", None).await.unwrap();
+        assert!(bound.local_addr().unwrap().ip().is_loopback());
+    }
+
+    /// An answer to GET `path` on `addr`, read to its end.
+    async fn get(addr: std::net::SocketAddr, path: &str) -> String {
+        let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
+        conn.write_all(format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+        let mut answer = String::new();
+        conn.read_to_string(&mut answer).await.unwrap();
+        answer
+    }
+
+    #[tokio::test]
+    async fn a_stop_lets_open_requests_finish_and_cuts_streams_after_the_grace() {
+        let (started, mut running) = tokio::sync::mpsc::channel::<()>(1);
+        let router = axum::Router::new()
+            .route(
+                "/slow",
+                axum::routing::get(move || {
+                    let started = started.clone();
+                    async move {
+                        let _ = started.send(()).await;
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        "done"
+                    }
+                }),
+            )
+            .route(
+                "/endless",
+                axum::routing::get(|| async { axum::body::Body::from_stream(futures_util::stream::pending::<Result<axum::body::Bytes, std::io::Error>>()) }),
+            );
+
+        // A request open when the stop comes still gets its answer; then the
+        // shell ends, before the grace is over.
+        let listener = listen("127.0.0.1:0", None).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, stopping) = watch::channel(false);
+        let serving = tokio::spawn(with_grace(serve_until(listener, router.clone(), stopping.clone()), stopping, Duration::from_secs(5)));
+        let slow = tokio::spawn(get(addr, "/slow"));
+        running.recv().await.unwrap();
+        stop.send(true).unwrap();
+        assert!(slow.await.unwrap().ends_with("done"));
+        tokio::time::timeout(Duration::from_secs(2), serving).await.expect("it ends once nothing is open").unwrap().unwrap();
+        assert!(tokio::net::TcpStream::connect(addr).await.is_err(), "it takes no more connections");
+
+        // A stream that never ends is cut after the grace.
+        let listener = listen("127.0.0.1:0", None).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, stopping) = watch::channel(false);
+        let serving = tokio::spawn(with_grace(serve_until(listener, router, stopping.clone()), stopping, Duration::from_millis(200)));
+        let mut conn = tokio::net::TcpStream::connect(addr).await.unwrap();
+        conn.write_all(b"GET /endless HTTP/1.1\r\nHost: localhost\r\n\r\n").await.unwrap();
+        let mut head = [0; 12];
+        conn.read_exact(&mut head).await.unwrap();
+        assert_eq!(&head, b"HTTP/1.1 200");
+        stop.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), serving).await.expect("the grace ends it").unwrap().unwrap();
     }
 }

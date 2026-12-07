@@ -37,6 +37,39 @@ runs git itself, it only says how to use it. Platforms are kept in
 `appos use <name>` switch between them. Without `--platform-addr`, the API
 is served on the main address under `/_platform`.
 
+## Under systemd
+
+With a socket unit, systemd holds the site's port and passes it to the
+shell (socket activation): the shell serves on that socket instead of
+`--addr`, and new connections wait while it restarts. Such a socket
+counts as reached from other machines, so the shell needs `--auth` and
+`--policy`, or `--no-auth`. With `Type=notify`, systemd hears when the
+shell serves. SIGTERM, which `systemctl stop` sends, stops it: it takes
+no new connections, gives the open requests 10 seconds and exits;
+streams still open then are cut. The shell sends no watchdog pings.
+`--platform-addr` still binds its own port.
+
+Behind a proxy that ends TLS, give `--origin` the https address people
+use. The shell then sends HSTS, so browsers stay on https, and answers
+`www.` with that host by a 308 to the origin, path and query kept. Every
+other name it doesn't know gets 421.
+
+```ini
+# appos.socket
+[Socket]
+ListenStream=0.0.0.0:8080
+
+[Install]
+WantedBy=sockets.target
+
+# appos.service
+[Service]
+Type=notify
+ExecStart=/usr/local/bin/appos-shell --name acme --origin https://apps.acme.com \
+          --auth /etc/appos/auth.toml --policy /etc/appos/policy.csv --data /var/lib/appos
+TimeoutStopSec=20
+```
+
 ## Deploying
 
 A shell on one port, site and platform API together, and an app deployed

@@ -24,8 +24,9 @@
 //! The kit is a sandbox like an app: it may call `config.get` and
 //! `http.fetch`, and nothing else. No files, no environment, no kv; fetch
 //! only to its [http] hosts, as any kit (fetch.rs). Each step runs in a fresh instance with an app's fuel and
-//! memory, for at most 10 seconds. A kit that fails shows "sign-in
-//! unavailable"; the site goes on.
+//! memory, for at most 10 seconds. What it prints is its log: the shell's
+//! stderr gets it at every step, each line after "sign-in: ". A kit that
+//! fails shows "sign-in unavailable"; the site goes on.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -103,7 +104,7 @@ impl SignInKit {
 
     async fn run(&self, req: Request, start: bool) -> Step {
         let deadline = Instant::now() + TIME;
-        // What it prints, such as a panic's message, shows when it fails.
+        // What it prints is its log, such as a panic's message.
         let output = MemoryOutputPipe::new(MAX_OUTPUT);
         let ctx = Ctx {
             wasi: WasiCtx::builder().stdout(output.clone()).stderr(output.clone()).build(),
@@ -125,12 +126,15 @@ impl SignInKit {
             if start { provider.call_start(&mut store, &req).await } else { provider.call_finish(&mut store, &req).await }
         })
         .await;
-        let printed = String::from_utf8_lossy(&output.contents()).trim().to_string();
-        let printed = if printed.is_empty() { String::new() } else { format!("\n{printed}") };
+        // On the shell's stderr at every step, not only when it fails.
+        let printed = logged(&output.contents());
+        if !printed.is_empty() {
+            eprintln!("{printed}");
+        }
         match ran {
             Ok(Ok(step)) => self.step(step),
-            Ok(Err(e)) => self.failed(&format!("{e:#}{printed}")),
-            Err(_) => self.failed(&format!("took longer than {} s{printed}", TIME.as_secs())),
+            Ok(Err(e)) => self.failed(&format!("{e:#}")),
+            Err(_) => self.failed(&format!("took longer than {} s", TIME.as_secs())),
         }
     }
 
@@ -157,6 +161,14 @@ impl SignInKit {
         eprintln!("sign-in: {}: {why}", self.file);
         Step::Unavailable("Sign-in isn't working right now. Try again in a moment.".into())
     }
+}
+
+/// What a kit printed in a step (stdout and stderr), for the shell's
+/// stderr: each line after "sign-in: ", without empty ones.
+fn logged(printed: &[u8]) -> String {
+    let lines = String::from_utf8_lossy(printed);
+    let lines: Vec<String> = lines.lines().map(str::trim_end).filter(|l| !l.is_empty()).map(|l| format!("sign-in: {l}")).collect();
+    lines.join("\n")
 }
 
 /// The request a sign-in kit gets, for the sign-in `pending`.
@@ -322,6 +334,15 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_GATEWAY);
         assert!(body.contains("Sign-in isn&#39;t working right now"), "{body}");
         assert_eq!(send(&app, get("/", "")).await.0, StatusCode::OK);
+    }
+
+    #[test]
+    fn what_the_kit_prints_is_its_log() {
+        // Development: the code it would mail; a panic's message.
+        let printed = b"code for ann@acme.com: 314159\r\n\n  \nthread 'main' panicked at src/lib.rs:3:5:\nno mail token\n";
+        assert_eq!(logged(printed), "sign-in: code for ann@acme.com: 314159\nsign-in: thread 'main' panicked at src/lib.rs:3:5:\nsign-in: no mail token");
+        assert_eq!(logged(b""), "", "nothing printed, nothing logged");
+        assert_eq!(logged(b"\xffbad bytes"), "sign-in: \u{fffd}bad bytes");
     }
 
     #[test]

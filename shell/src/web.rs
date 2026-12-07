@@ -66,8 +66,37 @@ pub fn router(shell: Arc<Shell>) -> Router {
         .layer(axum::middleware::from_fn_with_state(shell.clone(), crate::auth::identify))
         .layer(axum::middleware::from_fn(same_origin_writes))
         .layer(axum::middleware::from_fn_with_state(own_hosts(&[&shell.origin]), own_host))
+        .layer(axum::middleware::from_fn_with_state(Arc::<str>::from(shell.origin.as_str()), www_to_origin))
         .layer(axum::middleware::map_response(security_headers))
+        .layer(axum::middleware::map_response_with_state(shell.origin.starts_with("https://"), hsts))
         .with_state(shell)
+}
+
+/// www.<the origin's host> is the site under the name people also type: a
+/// 308 to the origin, path and query kept, before the host check, which
+/// would answer it 421.
+async fn www_to_origin(State(origin): State<Arc<str>>, req: Request, next: axum::middleware::Next) -> Response {
+    let www = |host: &str| -> Option<bool> {
+        let own = plain_host(origin.parse::<axum::http::Uri>().ok()?.host()?);
+        let host = plain_host(host.parse::<axum::http::uri::Authority>().ok()?.host());
+        Some(host.strip_prefix("www.") == Some(own.as_str()))
+    };
+    if req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).and_then(www) == Some(true) {
+        let path = req.uri().path_and_query().map_or("/", |p| p.as_str());
+        if let Ok(to) = HeaderValue::from_str(&format!("{}{path}", origin.trim_end_matches('/'))) {
+            return (StatusCode::PERMANENT_REDIRECT, [(header::LOCATION, to)]).into_response();
+        }
+    }
+    next.run(req).await
+}
+
+/// On an https origin browsers stay on https. TLS ends at a proxy in
+/// front, so the shell is the one to say so.
+async fn hsts(State(https): State<bool>, mut resp: Response) -> Response {
+    if https {
+        resp.headers_mut().insert(header::STRICT_TRANSPORT_SECURITY, HeaderValue::from_static("max-age=31536000"));
+    }
+    resp
 }
 
 /// Answers only under its own names, so a web page can't reach the shell
@@ -843,24 +872,26 @@ async fn dispatch(State(shell): S, who: Who, req: Request) -> Response {
 }
 
 /// A request to an app, read: its path below the app, query and form,
-/// and for a kit's page its headers.
+/// and for a kit's page its headers and body.
 struct AppRequest {
     method: Method,
     path: String,
     query: Vec<(String, String)>,
     form: Vec<(String, String)>,
     headers: Vec<(String, String)>,
+    body: Vec<u8>,
 }
 
-/// The headers a kit's page gets: not Authorization, and no cookie of
-/// sign-in's.
-fn kit_headers(headers: &HeaderMap) -> Vec<(String, String)> {
+/// The headers a kit's page gets: no cookie of sign-in's, and not
+/// Authorization unless it is an API (`KitRoute::api`), whose tokens are
+/// the kit's.
+fn kit_headers(headers: &HeaderMap, api: bool) -> Vec<(String, String)> {
     let ours = |c: &str| [crate::auth::session::SESSION, crate::auth::session::SIGN_IN].iter().any(|n| c.trim().split('=').next() == Some(*n));
     let mut out = vec![];
     for (name, value) in headers {
         let Ok(value) = value.to_str() else { continue };
         match name.as_str() {
-            "authorization" => {}
+            "authorization" if !api => {}
             "cookie" => {
                 let kept: Vec<&str> = value.split(';').filter(|c| !ours(c)).map(str::trim).collect();
                 if !kept.is_empty() {
@@ -875,14 +906,15 @@ fn kit_headers(headers: &HeaderMap) -> Vec<(String, String)> {
 
 async fn dispatch_app(shell: Arc<Shell>, who: Who, req: Request, htmx: bool) -> Response {
     let back = back_to(&shell, &req, htmx);
-    let req = match read_request(&shell, req).await {
+    let decoded = segments(req.uri().path());
+    let segments: Vec<&str> = decoded.iter().map(String::as_str).collect();
+    let kits = shell.kits.now();
+    let page = kits.page(method_of(&req).as_str(), &segments);
+    let req = match read_request(&shell, req, page.as_ref().is_some_and(|(route, ..)| route.for_programs())).await {
         Ok(req) => req,
         Err(e) => return e.into_response(),
     };
-    let decoded: Vec<String> = req.path.split('/').filter(|s| !s.is_empty()).map(percent_decode).collect();
-    let segments: Vec<&str> = decoded.iter().map(String::as_str).collect();
-    let kits = shell.kits.now();
-    if let Some((route, params, grants)) = kits.page(req.method.as_str(), &segments) {
+    if let Some((route, params, grants)) = page {
         let back = back.unwrap_or_else(|| req.path.clone());
         return kit_page(&shell, &who, route, params, grants, req, htmx, &back).await;
     }
@@ -975,22 +1007,37 @@ fn go(to: &str, htmx: bool) -> Response {
     resp
 }
 
-/// Reads the method, path, query and form; a body that is no form gets 400.
-async fn read_request(shell: &Arc<Shell>, req: Request) -> Result<AppRequest, (StatusCode, String)> {
-    // HEAD (link checkers, uptime monitors) is a GET without the body;
-    // hyper leaves the body out.
-    let method = if req.method() == Method::HEAD { Method::GET } else { req.method().clone() };
+/// The method a route answers: HEAD (link checkers, uptime monitors) is a
+/// GET without the body; hyper leaves the body out.
+fn method_of(req: &Request) -> Method {
+    if req.method() == Method::HEAD { Method::GET } else { req.method().clone() }
+}
+
+/// A path's segments, decoded.
+fn segments(path: &str) -> Vec<String> {
+    path.split('/').filter(|s| !s.is_empty()).map(percent_decode).collect()
+}
+
+/// Reads the method, path, query, form and body; a body that is no form
+/// gets 400, except for an API (`api`), whose body is any bytes.
+async fn read_request(shell: &Arc<Shell>, req: Request, api: bool) -> Result<AppRequest, (StatusCode, String)> {
+    let method = method_of(&req);
     let path = req.uri().path().to_string();
     let query = pairs(req.uri().query());
-    let headers = kit_headers(req.headers());
+    let headers = kit_headers(req.headers(), api);
     let body = axum::body::Bytes::from_request(req, shell).await.map_err(|e| (e.status(), e.body_text()))?;
-    let form = if method == Method::GET {
-        vec![]
-    } else {
-        let text = std::str::from_utf8(&body).map_err(|_| (StatusCode::BAD_REQUEST, "form body is not UTF-8".to_string()))?;
-        pairs(Some(text))
+    let form = match std::str::from_utf8(&body) {
+        _ if method == Method::GET => vec![],
+        Ok(text) => pairs(Some(text)),
+        Err(_) if api => vec![],
+        Err(_) => return Err((StatusCode::BAD_REQUEST, "form body is not UTF-8".to_string())),
     };
-    Ok(AppRequest { method, path, query, form, headers })
+    Ok(AppRequest { method, path, query, form, headers, body: body.to_vec() })
+}
+
+/// A short answer in plain text, for programs (`KitRoute::api`).
+fn plain(status: StatusCode, text: &str) -> Response {
+    (status, [(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text.to_string()).into_response()
 }
 
 fn turned_off(shell: &Shell, who: &Who, app: &LoadedApp) -> Response {
@@ -1099,7 +1146,9 @@ async fn run(shell: &Arc<Shell>, who: &Who, app: &LoadedApp, route: &runtime::Ro
 }
 
 /// A kit's page: AppOS checks the policy, under the name the page is at,
-/// then the kit answers.
+/// then the kit answers. An API for programs (`KitRoute::api`) gets no
+/// browser's handling: no htmx, no sign-in, no page for a refusal or a
+/// failure, only its status in plain text.
 #[allow(clippy::too_many_arguments)]
 async fn kit_page(
     shell: &Arc<Shell>,
@@ -1111,6 +1160,8 @@ async fn kit_page(
     htmx: bool,
     back: &str,
 ) -> Response {
+    let api = route.for_programs();
+    let htmx = htmx && !api;
     let name = route.name().to_string();
     let held: Vec<String> = grants.iter().map(|g| g.name.clone()).collect();
     let may: Vec<String> = match &shell.policy {
@@ -1127,6 +1178,9 @@ async fn kit_page(
     if !may.iter().any(|g| route.takes(g)) {
         let whom = if who.identity().is_some() { "signed in" } else { "not signed in" };
         println!("[{name}] {}: denied {} ({whom})", route.pattern(), route.grant());
+        if api {
+            return plain(StatusCode::FORBIDDEN, &format!("not allowed: this needs {}", route.grant()));
+        }
         if route.on_platform() && (who.identity().is_some() || shell.auth.is_none()) {
             let text = format!("This needs {}, and policy.csv doesn't give it to you.", route.grant());
             return message(shell, who, StatusCode::FORBIDDEN, "Not allowed", &text);
@@ -1152,12 +1206,14 @@ async fn kit_page(
         origin: shell.origin.clone(),
         htmx,
         headers: req.headers,
+        body: req.body,
     };
     // In a task of its own: a kit that panics fails its page, not the shell.
+    // The time is for making the reply; a stream in it is sent after.
     let answer = tokio::spawn(route.respond(cx, request));
     let abort = answer.abort_handle();
     let failed = match tokio::time::timeout(KIT_PAGE_TIME, answer).await {
-        Ok(Ok(Ok(reply))) => return reply_of(shell, who, &name, &req.path, htmx, reply),
+        Ok(Ok(Ok(reply))) => return reply_of(shell, who, &name, &req.path, htmx, api, reply),
         Ok(Ok(Err(e))) => format!("{e:#}"),
         Ok(Err(e)) => format!("the kit crashed: {e}"),
         Err(_) => {
@@ -1166,20 +1222,25 @@ async fn kit_page(
         }
     };
     eprintln!("[{name}] {}: {failed}", route.pattern());
+    if api {
+        return plain(StatusCode::SERVICE_UNAVAILABLE, "unavailable right now");
+    }
     message(shell, who, StatusCode::SERVICE_UNAVAILABLE, "Unavailable", "This page is unavailable right now. The rest of the site works.")
 }
 
-/// A kit page's reply in HTTP: a file, a document of its own, or a page
-/// in the layout (`render`); with the headers it asked for.
-fn reply_of(shell: &Shell, who: &Who, name: &str, path: &str, htmx: bool, reply: crate::kit::Reply) -> Response {
+/// A kit page's reply in HTTP: a stream, a file, a document of its own,
+/// or a page in the layout (`render`); with the headers it asked for.
+fn reply_of(shell: &Shell, who: &Who, name: &str, path: &str, htmx: bool, api: bool, reply: crate::kit::Reply) -> Response {
     let status = StatusCode::from_u16(reply.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    let mut resp = match (reply.file, reply.document, reply.redirect) {
-        (Some((kind, body)), ..) => match HeaderValue::try_from(kind) {
+    let mut resp = match (reply.stream, reply.file, reply.document, reply.redirect) {
+        (Some(body), ..) => (status, body.take()).into_response(),
+        (None, Some((kind, body)), ..) => match HeaderValue::try_from(kind) {
             Ok(kind) => (status, [(header::CONTENT_TYPE, kind)], body).into_response(),
+            Err(_) if api => return plain(StatusCode::INTERNAL_SERVER_ERROR, "the kit sent a reply of no type"),
             Err(_) => return message(shell, who, StatusCode::INTERNAL_SERVER_ERROR, "Kit error", "The kit sent a file of no type."),
         },
-        (None, true, None) => (status, Html(reply.html.into_iter().map(|(_, h)| h).collect::<String>())).into_response(),
-        (None, _, redirect) => {
+        (None, None, true, None) => (status, Html(reply.html.into_iter().map(|(_, h)| h).collect::<String>())).into_response(),
+        (None, None, _, redirect) => {
             let page = runtime::Page { status: reply.status, redirect, head: reply.head, html: reply.html };
             render(shell, who, name, &reply.title, path, htmx, page)
         }
@@ -1203,14 +1264,15 @@ async fn platform_page(State(shell): S, who: Who, req: Request) -> Response {
         Method::GET | Method::HEAD => req.uri().path_and_query().map_or("/", |p| p.as_str()).to_string(),
         _ => req.uri().path().split('/').nth(1).map_or("/".into(), |name| format!("/{name}")),
     };
-    let req = match read_request(&shell, req).await {
+    let decoded = segments(req.uri().path());
+    let segments: Vec<&str> = decoded.iter().map(String::as_str).collect();
+    let kits = shell.kits.fixed().clone();
+    let page = kits.platform_page(method_of(&req).as_str(), &segments);
+    let req = match read_request(&shell, req, page.as_ref().is_some_and(|(route, ..)| route.for_programs())).await {
         Ok(req) => req,
         Err(e) => return e.into_response(),
     };
-    let decoded: Vec<String> = req.path.split('/').filter(|s| !s.is_empty()).map(percent_decode).collect();
-    let segments: Vec<&str> = decoded.iter().map(String::as_str).collect();
-    let kits = shell.kits.fixed().clone();
-    match kits.platform_page(req.method.as_str(), &segments) {
+    match page {
         Some((route, params, grants)) => kit_page(&shell, &who, route, params, grants, req, htmx, &back).await,
         None => message(&shell, &who, StatusCode::NOT_FOUND, "Not found", "No such page."),
     }
@@ -1564,6 +1626,31 @@ mod tests {
         }
     }
 
+    /// www.<the origin's host> goes to the origin; an https origin keeps
+    /// browsers on https.
+    #[tokio::test]
+    async fn www_goes_to_the_origin_and_https_stays_https() {
+        let site = |origin: &str| {
+            let parts = crate::testing::parts(Default::default(), Default::default());
+            router(Shell::new(crate::shell::Parts { origin: origin.into(), ..parts }).unwrap())
+        };
+        let get = |app: Router, host: &'static str, uri: &'static str| async move {
+            app.oneshot(Request::builder().uri(uri).header(header::HOST, host).body(Body::empty()).unwrap()).await.unwrap()
+        };
+        let https = site("https://apps.acme.com");
+        let resp = get(https.clone(), "WWW.apps.acme.com", "/webinars/desk?id=7").await;
+        assert_eq!(resp.status(), StatusCode::PERMANENT_REDIRECT);
+        assert_eq!(resp.headers()[header::LOCATION], "https://apps.acme.com/webinars/desk?id=7");
+        assert_eq!(get(https.clone(), "www.apps.acme.com:443", "/").await.headers()[header::LOCATION], "https://apps.acme.com/");
+        let resp = get(https.clone(), "apps.acme.com", "/_platform/spec").await;
+        assert_ne!(resp.status(), StatusCode::PERMANENT_REDIRECT);
+        assert_eq!(resp.headers()[header::STRICT_TRANSPORT_SECURITY], "max-age=31536000");
+        assert_eq!(get(https.clone(), "www.evil.example", "/").await.status(), StatusCode::MISDIRECTED_REQUEST);
+        assert_eq!(get(https, "www.apps.acme.com.evil.example", "/").await.status(), StatusCode::MISDIRECTED_REQUEST);
+        let http = get(site("http://localhost:8080"), "localhost:8080", "/_platform/spec").await;
+        assert!(http.headers().get(header::STRICT_TRANSPORT_SECURITY).is_none(), "not on http");
+    }
+
     /// DNS rebinding: a page under another name reaches neither listener.
     #[tokio::test]
     async fn only_own_names_localhost_and_ip_addresses_are_answered() {
@@ -1767,5 +1854,208 @@ mod tests {
 
         let (_dir, shell) = desk_shell(Some("p, anyone, desk, desk-read\n")).await;
         assert_eq!(ask(&router(shell), "GET", "/desk/7", "").await.0, StatusCode::OK);
+    }
+
+    /// A kit with pages at /notes/:id for PUT, PATCH and DELETE and an API
+    /// for programs at /api, which answer what they got (`seen`).
+    /// /api/stream streams what a test feeds it, after its handler
+    /// returned; /api/axum is an axum Router.
+    #[derive(Clone, Default)]
+    struct Notes {
+        feed: Arc<parking_lot::Mutex<Option<tokio::sync::mpsc::UnboundedSender<axum::body::Bytes>>>>,
+    }
+
+    fn seen(req: &KitRequest) -> crate::kit::Reply {
+        crate::kit::Reply::json(&serde_json::json!({
+            "method": req.method,
+            "path": req.path,
+            "authorization": req.header("authorization"),
+            "cookie": req.header("cookie"),
+            "form": req.form,
+            "body": req.body,
+            "json": req.json::<serde_json::Value>().ok(),
+            "htmx": req.htmx,
+        }))
+    }
+
+    impl crate::kit::Kit for Notes {
+        fn wit(&self) -> Vec<(String, String)> {
+            vec![("notes.wit".into(), "package acme:notes;\ninterface n { f: func(); }\n".into())]
+        }
+        fn grants(&self) -> Vec<Grant> {
+            vec![Grant::new("notes-api", "Use the notes", &["acme:notes/n#f"], 1)]
+        }
+        fn link(&self, _: &mut crate::kit::KitLinker<'_>) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn routes(&self) -> Vec<KitRoute> {
+            use crate::kit::{Reply, Respond};
+            let echo = |_: Context, req: KitRequest| -> Respond { Box::pin(async move { Ok(seen(&req)) }) };
+            let feed = self.feed.clone();
+            let stream = move |_, _| -> Respond {
+                let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+                *feed.lock() = Some(tx);
+                let chunks = futures_util::stream::unfold(rx, |mut rx| async move { Some((Ok::<_, std::io::Error>(rx.recv().await?), rx)) });
+                Box::pin(async move { Ok(Reply::stream("text/event-stream", chunks)) })
+            };
+            let api = Router::new()
+                .route(
+                    "/api/axum/items/{id}",
+                    axum::routing::put(|Path(id): Path<String>, headers: HeaderMap, body: axum::body::Bytes| async move {
+                        let token = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).unwrap_or("none").to_string();
+                        (StatusCode::CREATED, format!("{id} {token} {}", String::from_utf8_lossy(&body)))
+                    }),
+                )
+                .route(
+                    "/api/axum/events",
+                    get(|| async {
+                        let events = futures_util::stream::iter([Ok::<_, std::io::Error>("data: 1\n\n"), Ok("data: 2\n\n")]);
+                        ([(header::CONTENT_TYPE, "text/event-stream")], Body::from_stream(events))
+                    }),
+                );
+            let mounted = move |_, req: KitRequest| -> Respond {
+                let api = api.clone();
+                Box::pin(async move { Ok(Reply::from_http(tower::ServiceExt::oneshot(api, req.to_http()).await?)) })
+            };
+            vec![
+                KitRoute::put("/notes/:id", "notes-api", echo),
+                KitRoute::patch("/notes/:id", "notes-api", echo),
+                KitRoute::delete("/notes/:id", "notes-api", echo),
+                KitRoute::any("/api/lists/*rest", "notes-api", echo).api(),
+                KitRoute::get("/api/broken", "notes-api", |_, _| Box::pin(async move { anyhow::bail!("the notes' database is down") })).api(),
+                KitRoute::get("/api/stream", "notes-api", stream).api(),
+                KitRoute::any("/api/axum/*rest", "notes-api", mounted).api(),
+            ]
+        }
+    }
+
+    const NOTES_OPEN: &str = "p, anyone, notes, notes-api\np, anyone, api, notes-api\n";
+
+    /// A shell with Notes and `policy`, with sign-in (`auth`) or without.
+    async fn notes_shell(auth: bool, policy: &str) -> (tempfile::TempDir, Arc<Shell>, Notes) {
+        let notes = Notes::default();
+        let kits = crate::kit::Kits::builtin().with(notes.clone()).unwrap();
+        let policy = Arc::new(crate::access::Policies::built_in(policy, kits.names()).await.unwrap());
+        let auth = auth.then(|| crate::auth::Auth::parse("provider = \"dev\"", "http://localhost", [7; 32], "127.0.0.1:8080").unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let parts = crate::shell::Parts { kits, policy: Some(policy), auth, ..crate::testing::parts(dir.path().join("data"), Default::default()) };
+        (dir, Shell::new(parts).unwrap(), notes)
+    }
+
+    /// Sends `body` with `headers`: the status, headers and body of the answer.
+    async fn send(app: &Router, method: &str, uri: &str, headers: &[(&str, &str)], body: impl Into<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
+        let mut req = Request::builder().method(method).uri(uri).header(header::HOST, "localhost");
+        for (name, value) in headers {
+            req = req.header(*name, *value);
+        }
+        let response = app.clone().oneshot(req.body(body.into()).unwrap()).await.unwrap();
+        let (status, headers) = (response.status(), response.headers().clone());
+        (status, headers, to_bytes(response.into_body(), 1 << 20).await.unwrap().to_vec())
+    }
+
+    fn as_json(body: &[u8]) -> serde_json::Value {
+        serde_json::from_slice(body).unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(body)))
+    }
+
+    #[tokio::test]
+    async fn kits_take_put_patch_and_delete() {
+        let (_dir, shell, _) = notes_shell(false, NOTES_OPEN).await;
+        let app = router(shell);
+        let headers = [("content-type", "application/x-www-form-urlencoded"), ("authorization", "Bearer t0k3n")];
+        for method in ["PUT", "PATCH", "DELETE"] {
+            let (status, _, body) = send(&app, method, "/notes/7", &headers, "text=milk").await;
+            assert_eq!(status, StatusCode::OK, "{method}");
+            let seen = as_json(&body);
+            assert_eq!(seen["method"], method);
+            assert_eq!(seen["form"], serde_json::json!([["text", "milk"]]));
+            assert_eq!(seen["body"], serde_json::json!(b"text=milk"));
+            assert!(seen["authorization"].is_null(), "only an API gets Authorization: {seen}");
+        }
+        assert_eq!(send(&app, "GET", "/notes/7", &[], "").await.0, StatusCode::NOT_FOUND);
+        assert_eq!(send(&app, "PUT", "/notes/7", &[], vec![0xff]).await.0, StatusCode::BAD_REQUEST, "a page for people takes forms");
+    }
+
+    #[tokio::test]
+    async fn an_api_gets_the_token_and_the_body_as_sent() {
+        let (_dir, shell, _) = notes_shell(false, NOTES_OPEN).await;
+        let app = router(shell);
+        let headers =
+            [("content-type", "application/json"), ("authorization", "Bearer t0k3n"), ("cookie", "appos-session=x; theme=dark"), ("hx-request", "true")];
+        let (status, h, body) = send(&app, "PUT", "/api/lists/3?full=1", &headers, r#"{"name":"Milch"}"#).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(h[header::CONTENT_TYPE], "application/json");
+        let seen = as_json(&body);
+        assert_eq!((&seen["method"], &seen["path"]), (&serde_json::json!("PUT"), &serde_json::json!("/api/lists/3")));
+        assert_eq!(seen["authorization"], "Bearer t0k3n");
+        assert_eq!(seen["cookie"], "theme=dark", "the shell's own cookies stay the shell's");
+        assert_eq!(seen["json"], serde_json::json!({ "name": "Milch" }));
+        assert_eq!(seen["htmx"], false, "no htmx for programs");
+
+        let (status, _, body) = send(&app, "POST", "/api/lists/3", &[], vec![0xff, 0x00]).await;
+        assert_eq!(status, StatusCode::OK, "any bytes, not only forms");
+        assert_eq!(as_json(&body)["body"], serde_json::json!([255, 0]));
+        for method in ["GET", "DELETE", "OPTIONS"] {
+            let (status, _, body) = send(&app, method, "/api/lists/3", &[], "").await;
+            assert_eq!(status, StatusCode::OK, "{method}");
+            assert_eq!(as_json(&body)["method"], method);
+        }
+        // HEAD is a GET without the body.
+        let (status, h, body) = send(&app, "HEAD", "/api/lists/3", &[], "").await;
+        assert_eq!((status, &h[header::CONTENT_TYPE], body.len()), (StatusCode::OK, &HeaderValue::from_static("application/json"), 0));
+    }
+
+    #[tokio::test]
+    async fn an_api_refusal_is_a_bare_403_and_a_failure_a_bare_503() {
+        // Sign-in, and a policy that gives the notes to the ops group only.
+        let (_dir, shell, _) = notes_shell(true, "p, group:ops, api, notes-api\np, group:ops, notes, notes-api\n").await;
+        let app = router(shell);
+        for headers in [&[][..], &[("hx-request", "true")], &[("authorization", "Bearer t0k3n")]] {
+            let (status, h, body) = send(&app, "GET", "/api/lists/3", headers, "").await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{headers:?}");
+            assert!(h.get(header::LOCATION).is_none() && h.get("hx-redirect").is_none(), "no sign-in: {h:?}");
+            assert_eq!(h[header::CONTENT_TYPE], "text/plain; charset=utf-8");
+            assert_eq!(String::from_utf8(body).unwrap(), "not allowed: this needs notes-api");
+        }
+        // A page for people sends them to sign in.
+        let (status, h, _) = send(&app, "PUT", "/notes/3", &[], "").await;
+        assert_eq!(status, StatusCode::SEE_OTHER);
+        assert!(h[header::LOCATION].to_str().unwrap().starts_with("/_auth/sign-in"), "{h:?}");
+
+        let (_dir, shell, _) = notes_shell(false, NOTES_OPEN).await;
+        let (status, h, body) = send(&router(shell), "GET", "/api/broken", &[], "").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(h[header::CONTENT_TYPE], "text/plain; charset=utf-8");
+        assert_eq!(String::from_utf8(body).unwrap(), "unavailable right now", "the error stays in the log");
+    }
+
+    #[tokio::test]
+    async fn a_streamed_reply_is_sent_after_its_handler_returned() {
+        use futures_util::StreamExt;
+        let (_dir, shell, notes) = notes_shell(false, NOTES_OPEN).await;
+        let req = Request::builder().uri("/api/stream").header(header::HOST, "localhost").body(Body::empty()).unwrap();
+        let response = router(shell).oneshot(req).await.unwrap();
+        // The handler returned, and nothing was fed yet.
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CONTENT_TYPE], "text/event-stream");
+        let feed = notes.feed.lock().take().unwrap();
+        let mut body = response.into_body().into_data_stream();
+        for chunk in ["data: 1\n\n", "data: 2\n\n"] {
+            feed.send(chunk.into()).unwrap();
+            assert_eq!(body.next().await.unwrap().unwrap(), chunk);
+        }
+        drop(feed);
+        assert!(body.next().await.is_none(), "it ends with its feed");
+    }
+
+    #[tokio::test]
+    async fn a_kit_serves_its_api_with_an_axum_router() {
+        let (_dir, shell, _) = notes_shell(false, NOTES_OPEN).await;
+        let app = router(shell);
+        let (status, _, body) = send(&app, "PUT", "/api/axum/items/9", &[("authorization", "Bearer t0k3n")], "milk").await;
+        assert_eq!((status, String::from_utf8(body).unwrap()), (StatusCode::CREATED, "9 Bearer t0k3n milk".to_string()));
+        let (status, h, body) = send(&app, "GET", "/api/axum/events", &[], "").await;
+        assert_eq!((status, &h[header::CONTENT_TYPE]), (StatusCode::OK, &HeaderValue::from_static("text/event-stream")));
+        assert_eq!(body, b"data: 1\n\ndata: 2\n\n");
+        assert_eq!(send(&app, "GET", "/api/axum/nothing", &[], "").await.0, StatusCode::NOT_FOUND, "the router's own 404");
     }
 }

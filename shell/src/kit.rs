@@ -30,7 +30,9 @@
 //! grant the person needs, and AppOS checks the policy before the page's
 //! code runs. A page for the people running the platform is on the
 //! platform's listener instead (`KitRoute::platform`): the admin screen is
-//! AdminKit's pages (admin/mod.rs).
+//! AdminKit's pages (admin/mod.rs). A route may be an API for programs
+//! with tokens of the kit's own (`KitRoute::api`), and a reply may stream
+//! (`Reply::stream`).
 //!
 //! Every function, page and `run` gets a `Context`, like Go's
 //! context.Context: the app, the signed-in user, the page and the
@@ -72,6 +74,14 @@ use crate::wasm_kit::{KitVersion, Slot, WasmKit};
 /// derive them.
 pub use wasmtime::component::{ComponentNamedList, ComponentType, Lift, Lower};
 pub use wasmtime::{Error, Result};
+
+/// The HTTP types of a kit's API (`KitRequest::to_http`,
+/// `Reply::from_http`, `Reply::stream`), as the shell uses them: the
+/// crates http 1 and bytes 1, axum 0.8's body and futures 0.3's Stream. An
+/// axum 0.8 Router takes and answers these as they are.
+pub use axum::body::{Body, Bytes};
+pub use axum::http;
+pub use futures_util::Stream;
 
 /// What a kit function returns.
 pub type Answer<'a, R> = Pin<Box<dyn Future<Output = Result<R>> + Send + 'a>>;
@@ -320,31 +330,55 @@ type Handler = Arc<dyn Fn(Context, KitRequest) -> Respond + Send + Sync>;
 /// booking-read.
 #[derive(Clone)]
 pub struct KitRoute {
-    method: String,
+    /// None for every method (`any`).
+    method: Option<String>,
     path: String,
     segments: Vec<String>,
     grant: String,
     handler: Handler,
     platform: bool,
+    api: bool,
 }
 
 impl KitRoute {
     /// GET `path`, like "/booking/:draft", where ":draft" takes any one
     /// segment; a last "*rest" takes the rest, one segment or more. The
     /// person needs `grant`, one of the kit's, or one a pattern like
-    /// `admin-*` matches.
+    /// `admin-*` matches. HEAD is a GET without the body.
     pub fn get(path: &str, grant: &str, f: impl Fn(Context, KitRequest) -> Respond + Send + Sync + 'static) -> KitRoute {
-        KitRoute::new("GET", path, grant, Arc::new(f))
+        KitRoute::new(Some("GET"), path, grant, Arc::new(f))
     }
 
     /// POST `path`: a form sent to it, as `KitRequest::form`.
     pub fn post(path: &str, grant: &str, f: impl Fn(Context, KitRequest) -> Respond + Send + Sync + 'static) -> KitRoute {
-        KitRoute::new("POST", path, grant, Arc::new(f))
+        KitRoute::new(Some("POST"), path, grant, Arc::new(f))
     }
 
-    fn new(method: &str, path: &str, grant: &str, handler: Handler) -> KitRoute {
+    /// PUT `path`; what was sent is in `KitRequest::body`.
+    pub fn put(path: &str, grant: &str, f: impl Fn(Context, KitRequest) -> Respond + Send + Sync + 'static) -> KitRoute {
+        KitRoute::new(Some("PUT"), path, grant, Arc::new(f))
+    }
+
+    /// PATCH `path`; what was sent is in `KitRequest::body`.
+    pub fn patch(path: &str, grant: &str, f: impl Fn(Context, KitRequest) -> Respond + Send + Sync + 'static) -> KitRoute {
+        KitRoute::new(Some("PATCH"), path, grant, Arc::new(f))
+    }
+
+    /// DELETE `path`.
+    pub fn delete(path: &str, grant: &str, f: impl Fn(Context, KitRequest) -> Respond + Send + Sync + 'static) -> KitRoute {
+        KitRoute::new(Some("DELETE"), path, grant, Arc::new(f))
+    }
+
+    /// Every method at `path`: the handler reads `KitRequest::method`
+    /// (GET for a HEAD). For an API with a router of its own, like an
+    /// axum Router behind "/api/*rest" (`KitRequest::to_http`).
+    pub fn any(path: &str, grant: &str, f: impl Fn(Context, KitRequest) -> Respond + Send + Sync + 'static) -> KitRoute {
+        KitRoute::new(None, path, grant, Arc::new(f))
+    }
+
+    fn new(method: Option<&str>, path: &str, grant: &str, handler: Handler) -> KitRoute {
         let segments = path.split('/').filter(|s| !s.is_empty()).map(str::to_string).collect();
-        KitRoute { method: method.into(), path: path.into(), segments, grant: grant.into(), handler, platform: false }
+        KitRoute { method: method.map(str::to_string), path: path.into(), segments, grant: grant.into(), handler, platform: false, api: false }
     }
 
     /// On the platform's listener, with the admin screen and the platform
@@ -359,6 +393,22 @@ impl KitRoute {
         self.platform
     }
 
+    /// An API for programs, like a phone app or a CLI, which send tokens
+    /// of the kit's own: the kit gets the Authorization header and checks
+    /// the token itself. The body may be any bytes (`KitRequest::body`).
+    /// AppOS still checks the route's grant first (`p, anyone, api,
+    /// zettel-api` lets every program try); a refusal is a bare 403 and a
+    /// failure a bare 503, as text, never a page or the sign-in.
+    pub fn api(mut self) -> KitRoute {
+        self.api = true;
+        self
+    }
+
+    /// Whether it is an API for programs (`api`).
+    pub(crate) fn for_programs(&self) -> bool {
+        self.api
+    }
+
     /// The grant the person needs.
     pub fn grant(&self) -> &str {
         &self.grant
@@ -370,9 +420,9 @@ impl KitRoute {
         casbin::function_map::key_match(grant, &self.grant)
     }
 
-    /// Like "GET /booking/:draft".
+    /// Like "GET /booking/:draft", or "ANY /api/*rest" for every method.
     pub fn pattern(&self) -> String {
-        format!("{} {}", self.method, self.path)
+        format!("{} {}", self.method.as_deref().unwrap_or("ANY"), self.path)
     }
 
     /// The name it is at: the path's first segment.
@@ -389,7 +439,7 @@ impl KitRoute {
         let rest = self.segments.last().and_then(|s| s.strip_prefix('*'));
         let fixed = self.segments.len() - usize::from(rest.is_some());
         let fits = if rest.is_some() { path.len() > fixed } else { path.len() == fixed };
-        if self.method != method || !fits {
+        if self.method.as_deref().is_some_and(|m| m != method) || !fits {
             return None;
         }
         let mut params = Vec::new();
@@ -419,14 +469,42 @@ pub struct KitRequest {
     pub form: Vec<(String, String)>,
     /// Where the site is, like "https://apps.acme.com".
     pub origin: String,
-    /// Sent by htmx: answer with what it swaps.
+    /// Sent by htmx: answer with what it swaps. Never on an API route.
     pub htmx: bool,
-    /// Its headers, names in lower case, without Authorization and the
-    /// shell's own cookies.
+    /// Its headers, names in lower case, without the shell's own cookies,
+    /// and without Authorization except on an API route (`KitRoute::api`).
     pub headers: Vec<(String, String)>,
+    /// The body as it was sent, for every method; empty without one, as
+    /// for a GET.
+    pub body: Vec<u8>,
 }
 
 impl KitRequest {
+    /// The body as JSON, like `let item: Item = req.json()?`.
+    pub fn json<T: DeserializeOwned>(&self) -> anyhow::Result<T> {
+        serde_json::from_slice(&self.body).map_err(|e| anyhow::anyhow!("the body is not the JSON expected: {e}"))
+    }
+
+    /// The request in HTTP, for an API with a router of its own, like an
+    /// axum Router: the method, the path with the query, the headers the
+    /// kit got and the body.
+    pub fn to_http(&self) -> http::Request<Body> {
+        let mut uri = uri_path(&self.path);
+        if !self.query.is_empty() {
+            uri.push('?');
+            uri.push_str(&form_urlencoded::Serializer::new(String::new()).extend_pairs(&self.query).finish());
+        }
+        let mut req = http::Request::new(Body::from(self.body.clone()));
+        *req.method_mut() = http::Method::from_bytes(self.method.as_bytes()).unwrap_or_default();
+        *req.uri_mut() = uri.parse().unwrap_or_else(|_| http::Uri::from_static("/"));
+        for (name, value) in &self.headers {
+            if let (Ok(name), Ok(value)) = (http::HeaderName::from_bytes(name.as_bytes()), http::HeaderValue::from_str(value)) {
+                req.headers_mut().append(name, value);
+            }
+        }
+        req
+    }
+
     /// A ":name" segment of the path.
     pub fn param(&self, name: &str) -> Option<&str> {
         first(&self.params, name)
@@ -458,8 +536,24 @@ fn first<'a>(pairs: &'a [(String, String)], name: &str) -> Option<&'a str> {
     pairs.iter().find(|(n, _)| n == name).map(|(_, v)| v.as_str())
 }
 
+/// A path as a URI takes it: what a URI can't hold, percent-encoded.
+fn uri_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len() + 1);
+    if !path.starts_with('/') {
+        out.push('/');
+    }
+    for b in path.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@/%".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 /// What a kit's page answers: a page in the shell's layout or a document
-/// of its own, a file, or where the browser goes next.
+/// of its own, a file, a stream, or where the browser goes next.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Reply {
     pub(crate) status: u16,
@@ -472,7 +566,39 @@ pub struct Reply {
     pub(crate) document: bool,
     /// Not a page: its type and bytes.
     pub(crate) file: Option<(String, Vec<u8>)>,
+    /// Not a page: a body sent as it comes, its type in `headers`.
+    pub(crate) stream: Option<Streamed>,
     pub(crate) headers: Vec<(String, String)>,
+}
+
+/// A body sent as it comes, after the kit's handler returned. A clone of
+/// the reply shares it: the one sent first sends it.
+#[derive(Clone)]
+pub(crate) struct Streamed(Arc<Mutex<Option<Body>>>);
+
+impl Streamed {
+    fn new(body: Body) -> Streamed {
+        Streamed(Arc::new(Mutex::new(Some(body))))
+    }
+
+    /// The body; empty once taken.
+    pub(crate) fn take(&self) -> Body {
+        self.0.lock().take().unwrap_or_default()
+    }
+}
+
+impl PartialEq for Streamed {
+    fn eq(&self, other: &Streamed) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Streamed {}
+
+impl std::fmt::Debug for Streamed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Streamed")
+    }
 }
 
 impl Reply {
@@ -491,6 +617,38 @@ impl Reply {
     /// Not a page: a script, a picture, data, as `content_type`.
     pub fn file(content_type: &str, body: impl Into<Vec<u8>>) -> Reply {
         Reply { status: 200, file: Some((content_type.into(), body.into())), ..Reply::default() }
+    }
+
+    /// `value` as JSON (application/json), for an API.
+    pub fn json(value: &impl Serialize) -> Reply {
+        match serde_json::to_vec(value) {
+            Ok(body) => Reply::file("application/json", body),
+            Err(e) => {
+                crate::terminal_errorln!("a kit's reply is no JSON: {e}");
+                Reply::file("text/plain; charset=utf-8", "the reply could not be written as JSON").status(500)
+            }
+        }
+    }
+
+    /// A body sent as it comes, like Server-Sent Events: AppOS sends each
+    /// chunk as `body` yields it, after the handler returned, until it
+    /// ends or the client goes. A page's 10 seconds are for the handler,
+    /// not for the stream. `header` and `status` apply as for a file.
+    pub fn stream<E>(content_type: &str, body: impl Stream<Item = std::result::Result<Bytes, E>> + Send + 'static) -> Reply
+    where
+        E: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        Reply { status: 200, stream: Some(Streamed::new(Body::from_stream(body))), ..Reply::default() }.header("content-type", content_type)
+    }
+
+    /// An HTTP response, as an axum Router answers one: its status, its
+    /// headers and its body, sent as it comes, so a stream keeps
+    /// streaming. With `KitRequest::to_http`, a kit serves its API with a
+    /// router of its own.
+    pub fn from_http(resp: http::Response<Body>) -> Reply {
+        let (parts, body) = resp.into_parts();
+        let headers = parts.headers.iter().map(|(k, v)| (k.as_str().to_string(), String::from_utf8_lossy(v.as_bytes()).into_owned())).collect();
+        Reply { status: parts.status.as_u16(), headers, stream: Some(Streamed::new(body)), ..Reply::default() }
     }
 
     /// Sends the browser to `to`, a path on this site: a 303, which htmx
@@ -669,7 +827,7 @@ fn packages(all: &[Registered]) -> anyhow::Result<BTreeMap<String, Package>> {
 fn check_routes(all: &[Registered]) -> anyhow::Result<()> {
     let mut names: HashMap<&str, usize> = HashMap::new();
     for (n, r) in all.iter().enumerate() {
-        let mut seen = HashSet::new();
+        let mut seen: Vec<(Option<&str>, Vec<String>)> = vec![];
         for route in &r.routes {
             let pattern = route.pattern();
             let name = route.name();
@@ -691,7 +849,11 @@ fn check_routes(all: &[Registered]) -> anyhow::Result<()> {
                     s.clone()
                 }
             };
-            anyhow::ensure!(seen.insert((route.method.as_str(), route.segments.iter().map(shape).collect::<Vec<_>>())), "page {pattern} twice");
+            // A page for every method (`any`) is twice with any other of
+            // the same shape.
+            let (method, shape) = (route.method.as_deref(), route.segments.iter().map(shape).collect::<Vec<_>>());
+            anyhow::ensure!(!seen.iter().any(|(m, s)| *s == shape && (m.is_none() || method.is_none() || *m == method)), "page {pattern} twice");
+            seen.push((method, shape));
             anyhow::ensure!(*names.entry(name).or_insert(n) == n, "two kits have pages at /{name}");
         }
     }
@@ -1673,6 +1835,137 @@ mod tests {
         }
         let err = kits.with(Other).err().unwrap().to_string();
         assert!(err.contains("two kits have pages at /front"), "{err}");
+    }
+
+    fn answer(method: &'static str) -> impl Fn(Context, KitRequest) -> Respond + Send + Sync + 'static {
+        move |_, _| Box::pin(async move { Ok(Reply::page(method, "")) })
+    }
+
+    #[test]
+    fn pages_take_put_patch_delete_and_any_method() {
+        let routes = vec![
+            KitRoute::put("/desk/:id", "desk-read", answer("put")),
+            KitRoute::patch("/desk/:id", "desk-read", answer("patch")),
+            KitRoute::delete("/desk/:id", "desk-read", answer("delete")),
+            KitRoute::any("/desk/api/*rest", "desk-read", answer("any")).api(),
+        ];
+        let kits = Kits::builtin().with(Pages(routes)).unwrap();
+        for method in ["PUT", "PATCH", "DELETE"] {
+            let (route, params, _) = kits.page(method, &["desk", "7"]).unwrap();
+            assert_eq!((route.pattern(), params), (format!("{method} /desk/:id"), vec![("id".to_string(), "7".to_string())]));
+            assert!(!route.for_programs());
+        }
+        assert!(kits.page("GET", &["desk", "7"]).is_none());
+        for method in ["GET", "POST", "PUT", "DELETE", "OPTIONS"] {
+            let (route, params, _) = kits.page(method, &["desk", "api", "lists", "3"]).unwrap();
+            assert_eq!((route.pattern(), params), ("ANY /desk/api/*rest".to_string(), vec![("rest".to_string(), "lists/3".to_string())]));
+            assert!(route.for_programs());
+        }
+
+        // A page for every method is twice with any other of its shape.
+        for other in [KitRoute::get("/desk/:other", "desk-read", answer("get")), KitRoute::any("/desk/:other", "desk-read", answer("any"))] {
+            let err = Kits::builtin().with(Pages(vec![KitRoute::any("/desk/:id", "desk-read", answer("any")), other])).err().unwrap().to_string();
+            assert!(err.contains("/desk/:other twice"), "{err}");
+        }
+        let err = Kits::builtin().with(Pages(vec![page("/desk/:id", "desk-read"), KitRoute::any("/desk/:x", "desk-read", answer("any"))])).err().unwrap();
+        assert!(err.to_string().contains("page ANY /desk/:x twice"), "{err}");
+    }
+
+    fn request() -> KitRequest {
+        KitRequest {
+            method: "PUT".into(),
+            path: "/api/lists/a%20b".into(),
+            params: vec![],
+            query: vec![("q".into(), "milk & honey".into()), ("n".into(), "1".into())],
+            form: vec![],
+            origin: "http://localhost".into(),
+            htmx: false,
+            headers: vec![
+                ("authorization".into(), "Bearer t0k3n".into()),
+                ("content-type".into(), "application/json".into()),
+                ("x-tag".into(), "a".into()),
+                ("x-tag".into(), "b".into()),
+            ],
+            body: br#"{"name":"Milch","done":false}"#.to_vec(),
+        }
+    }
+
+    #[test]
+    fn the_body_reads_as_json_and_replies_write_it() {
+        #[derive(Debug, PartialEq, Deserialize, Serialize)]
+        struct Item {
+            name: String,
+            done: bool,
+        }
+        let item: Item = request().json().unwrap();
+        assert_eq!(item, Item { name: "Milch".into(), done: false });
+        let err = KitRequest { body: b"name=Milch".to_vec(), ..request() }.json::<Item>().unwrap_err();
+        assert!(err.to_string().starts_with("the body is not the JSON expected"), "{err}");
+
+        let reply = Reply::json(&item).status(201);
+        assert_eq!((reply.status, reply.file), (201, Some(("application/json".to_string(), br#"{"name":"Milch","done":false}"#.to_vec()))));
+        let not_json = Reply::json(&HashMap::from([((1, 2), "a map with tuples for keys")]));
+        assert_eq!(not_json.status, 500);
+    }
+
+    /// A reply's streamed body, to its end.
+    async fn streamed(reply: &Reply) -> Vec<u8> {
+        axum::body::to_bytes(reply.stream.as_ref().unwrap().take(), 1 << 20).await.unwrap().to_vec()
+    }
+
+    #[tokio::test]
+    async fn a_request_goes_through_an_axum_router_and_back() {
+        use tower::ServiceExt;
+
+        let req = request().to_http();
+        assert_eq!(req.method(), http::Method::PUT);
+        assert_eq!(req.uri(), "/api/lists/a%20b?q=milk+%26+honey&n=1");
+        assert_eq!(req.headers()["authorization"], "Bearer t0k3n");
+        assert_eq!(req.headers().get_all("x-tag").iter().collect::<Vec<_>>(), ["a", "b"]);
+
+        // An API with a router of its own, which answers what it got.
+        async fn echo(
+            method: http::Method,
+            axum::extract::Path(list): axum::extract::Path<String>,
+            axum::extract::Query(query): axum::extract::Query<Vec<(String, String)>>,
+            headers: http::HeaderMap,
+            body: Bytes,
+        ) -> axum::response::Response {
+            let token = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+            let seen = serde_json::json!({ "method": method.as_str(), "list": list, "query": query, "token": token, "body": String::from_utf8_lossy(&body) });
+            axum::response::IntoResponse::into_response((http::StatusCode::CREATED, [("x-list", list)], axum::Json(seen)))
+        }
+        let router = axum::Router::new().route("/api/lists/{list}", axum::routing::put(echo));
+        let reply = Reply::from_http(router.oneshot(req).await.unwrap());
+        assert_eq!(reply.status, 201);
+        assert!(reply.headers.contains(&("content-type".to_string(), "application/json".to_string())), "{:?}", reply.headers);
+        assert!(reply.headers.contains(&("x-list".to_string(), "a b".to_string())), "{:?}", reply.headers);
+        let seen: serde_json::Value = serde_json::from_slice(&streamed(&reply).await).unwrap();
+        assert_eq!(
+            seen,
+            serde_json::json!({
+                "method": "PUT",
+                "list": "a b",
+                "query": [["q", "milk & honey"], ["n", "1"]],
+                "token": "Bearer t0k3n",
+                "body": r#"{"name":"Milch","done":false}"#,
+            })
+        );
+        assert!(streamed(&reply).await.is_empty(), "a body is sent once");
+
+        // A path a kit made up, with what a URI can't hold, still goes.
+        let odd = KitRequest { path: "api/a b/ü".into(), query: vec![], ..request() }.to_http();
+        assert_eq!(odd.uri(), "/api/a%20b/%C3%BC");
+    }
+
+    #[tokio::test]
+    async fn a_stream_is_a_reply_like_a_file() {
+        let chunks = futures_util::stream::iter([Ok::<_, std::io::Error>(Bytes::from("data: 1\n\n")), Ok(Bytes::from("data: 2\n\n"))]);
+        let reply = Reply::stream("text/event-stream", chunks).status(202).header("cache-control", "no-cache");
+        assert_eq!(reply.status, 202);
+        assert_eq!(reply.headers, [("content-type".to_string(), "text/event-stream".to_string()), ("cache-control".to_string(), "no-cache".to_string())]);
+        assert_eq!(reply.clone(), reply, "a clone shares the stream");
+        assert_eq!(streamed(&reply).await, b"data: 1\n\ndata: 2\n\n");
     }
 
     #[test]

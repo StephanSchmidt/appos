@@ -33,3 +33,28 @@ have pages of its own, like Kitewell's `/book`; a Wasm kit's are at
 to the hosts in kit.toml's `[http]`, over https; apps have no network at
 all. While a kit is off, the apps that hold its grants answer 503 and
 their commands to it wait.
+
+## APIs and streams
+
+A Rust kit's route may be an API for programs, like a phone app or a CLI,
+instead of a page for people. `KitRoute::get`, `post`, `put`, `patch` and
+`delete` take one method, `any` takes every method, and `.api()` makes
+the route an API. Its handler gets the body as it was sent
+(`KitRequest::body`, any bytes; `json()` reads it) and the Authorization
+header, which pages for people never get. The tokens are the kit's, and
+it checks them itself. AppOS still checks the route's grant first, so
+policy.csv says who may try: `p, anyone, api, zettel-api` lets every
+program reach `/api/...`. A refusal is a bare 403 and a failure a bare
+503, in plain text, never a page or the sign-in. `Reply::json` answers
+JSON. Bodies are at most 256 KB, as for apps.
+
+A kit with an API in axum keeps it: a route `any("/api/*rest", ...)`
+hands `req.to_http()` to its Router and answers with
+`Reply::from_http(response)`. `appos_shell::kit` has the types (`http`,
+`Body`, `Bytes`, `Stream`), axum 0.8's.
+
+`Reply::stream` sends a body as it comes, like Server-Sent Events: the
+handler returns at once, and each chunk goes out as the stream yields it.
+A page has 10 seconds to answer, but its stream may run longer, until it
+ends, the client goes or the shell stops. A reply from `from_http`
+streams the same way.

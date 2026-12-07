@@ -25,6 +25,8 @@ form_urlencoded = "1"
 futures-util = { version = "0.3", default-features = false }
 getrandom = "0.4"
 hmac = "0.13"
+# The site's socket from systemd (socket activation, LISTEN_FDS).
+listenfd = "1"
 parking_lot = "0.12"
 rusqlite = { version = "0.42", features = ["bundled", "hooks"] }
 semver = "1"
@@ -41,6 +43,10 @@ wasmtime = "50.0.2"
 wit-parser = "0.261"
 wasmtime-wasi = "50.0.2"
 zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+
+[target.'cfg(unix)'.dependencies]
+# Tells systemd the shell is ready and when it stops (Type=notify).
+sd-notify = "0.5"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
