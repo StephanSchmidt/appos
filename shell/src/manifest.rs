@@ -197,6 +197,12 @@ impl Risk {
         }
     }
 
+    /// The grants apps can hold that have no level: an app that holds
+    /// one is unrated.
+    pub fn unrated(&self, kits: &crate::kit::Kits) -> Vec<String> {
+        kits.for_apps().into_iter().filter(|g| self.of(g).is_none()).collect()
+    }
+
     /// Every rated grant and its level.
     pub fn levels(&self) -> &BTreeMap<String, u8> {
         &self.0
@@ -552,6 +558,14 @@ mod tests {
             Risk::parse("kv-fly = 2").unwrap().check(&crate::kit::Kits::builtin()).unwrap_err().to_string().contains("the kv- grants are kv-read, kv-write")
         );
         assert!(Risk::parse("score-read = 4").unwrap().check(&crate::kit::Kits::builtin()).is_ok(), "a Wasm kit's grant may come later");
+    }
+
+    #[test]
+    fn the_grants_apps_can_hold_without_a_level_are_unrated() {
+        let unrated = Risk::parse("kv-read = 1").unwrap().unrated(&crate::kit::Kits::builtin());
+        assert!(unrated.iter().any(|g| g == "kv-write"));
+        assert!(!unrated.iter().any(|g| g == "kv-read"));
+        assert!(!unrated.iter().any(|g| g.starts_with(crate::access::ADMIN_PREFIX)), "the admin screen's grants are for people");
     }
 
     #[test]

@@ -266,6 +266,12 @@ async fn serve_with(mut opts: Options, kits: kit::Kits, people: Option<Arc<dyn P
     let inherited = systemd_socket()?;
     check_auth(&opts, inherited.is_some())?;
     opts.risk.check(&kits)?;
+    // Said, not refused: no app may hold one yet. The admin screen warns
+    // about an app that does. Without a risk file nothing is rated.
+    let unrated = opts.risk.unrated(&kits);
+    if !opts.risk.levels().is_empty() && !unrated.is_empty() {
+        println!("risk.toml: no level for {}; an app holding one is unrated", unrated.join(", "));
+    }
     let engine = runtime::engine()?;
     let db = tx::open_db(&opts.data.join("appos.db"))?;
     // No platform.db yet: the first start, with no last one to compare with.

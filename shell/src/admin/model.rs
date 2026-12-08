@@ -400,7 +400,8 @@ pub(super) fn problems(app: &App, risk: &Risk, events: &[Event], now: i64) -> Ve
         if !unrated.is_empty() {
             let line = format!("The risk file has no level for {}", and(&unrated));
             let text = format!("Risk unknown: {}", uncapitalize(&line));
-            out.push(Problem { kind: ProblemKind::Unrated, tone: Tone::Caution, text, line, since: deployed });
+            // A warning, not a caution: the app reaches what nobody rated.
+            out.push(Problem { kind: ProblemKind::Unrated, tone: Tone::Warning, text, line, since: deployed });
         }
     }
     // A refusal matters until a deploy after it gets through: while the
@@ -682,6 +683,27 @@ mod tests {
         crate::deploy::deploy(&shell, &crate::testing::bundle("2", None).pack().unwrap(), crate::platform::Actor::Cli).await.unwrap();
         let (apps, _) = load(&shell, crate::platform::now_ms());
         assert_eq!(apps.iter().find(|a| a.id == "test").unwrap().folder_version(), None, "deployed");
+    }
+
+    /// An app holding a grant without a level is a warning; one holding
+    /// none, or only rated ones, has no such problem.
+    #[tokio::test]
+    async fn an_app_reaching_what_nobody_rated_is_a_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let shell = crate::testing::shell_with(dir.path().to_path_buf(), Risk::parse("kv-read = 1").unwrap());
+        for (id, grants) in [("none", ""), ("rated", "'kv-read'"), ("unrated", "'kv-read', 'kv-write'")] {
+            let checked = crate::testing::app_bundle(id, grants).checked().unwrap();
+            let app = crate::runtime::load(&shell.engine, shell.db.clone(), &shell.kits.now(), &checked, &shell.data).await.unwrap();
+            shell.state.insert_loaded([Arc::new(app)]).await.unwrap();
+        }
+        let (apps, _) = load(&shell, crate::platform::now_ms());
+        let unrated = |id: &str| -> Vec<(Tone, String)> {
+            let app = apps.iter().find(|a| a.id == id).unwrap();
+            app.problems.iter().filter(|p| p.kind == ProblemKind::Unrated).map(|p| (p.tone, p.line.clone())).collect()
+        };
+        assert_eq!(unrated("none"), []);
+        assert_eq!(unrated("rated"), []);
+        assert_eq!(unrated("unrated"), [(Tone::Warning, "The risk file has no level for kv-write".to_string())]);
     }
 
     /// A "seen" names its problems by id and reads them back; none is

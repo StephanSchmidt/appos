@@ -233,15 +233,16 @@ names! {
 }
 
 impl Severity {
-    /// The kind's base, one step up for an app at high or critical risk.
-    pub fn of(kind: Kind, risk: Option<u8>) -> Self {
+    /// The kind's base, one step up for an app at high or critical risk,
+    /// and for an unrated one: a risk nobody knows is no safer.
+    pub fn of(kind: Kind, risk: Option<u8>, unrated: bool) -> Self {
         let base = match kind {
             Kind::Deployed | Kind::TurnedOn | Kind::Seen | Kind::Unfrozen => Severity::Info,
             Kind::RolledBack | Kind::RiskChanged | Kind::PolicyChanged | Kind::LimitsSet | Kind::MessageRetried => Severity::Low,
             Kind::Refused | Kind::LimitHit | Kind::Held | Kind::TurnedOff | Kind::Frozen => Severity::Medium,
             Kind::AutoRolledBack | Kind::PolicyRefused | Kind::MessageFailed => Severity::High,
         };
-        if risk.is_some_and(|r| Band::of(r) >= Band::High) { base.up() } else { base }
+        if unrated || risk.is_some_and(|r| Band::of(r) >= Band::High) { base.up() } else { base }
     }
 
     fn up(self) -> Self {
@@ -376,6 +377,9 @@ pub struct NewEvent<'a> {
     pub message: &'a str,
     pub reason: Option<&'a str>,
     pub risk: Option<u8>,
+    /// The app holds a grant the risk file has no level for, so `risk` is
+    /// none (`rated`).
+    pub unrated: bool,
     pub recovery_ms: Option<i64>,
     pub outcome: Option<Outcome>,
     pub before: Option<&'a str>,
@@ -385,7 +389,12 @@ pub struct NewEvent<'a> {
 impl<'a> NewEvent<'a> {
     /// An event with only what every event has.
     pub fn new(app_id: &'a str, label: &'a str, kind: Kind, actor: Actor, message: &'a str) -> Self {
-        NewEvent { app_id, label, kind, actor, message, reason: None, risk: None, recovery_ms: None, outcome: None, before: None, person: None }
+        NewEvent { app_id, label, kind, actor, message, reason: None, risk: None, unrated: false, recovery_ms: None, outcome: None, before: None, person: None }
+    }
+
+    /// With the app's risk as the risk file rates it: none while unrated.
+    pub fn rated(self, risk: Option<u8>) -> Self {
+        NewEvent { risk, unrated: risk.is_none(), ..self }
     }
 }
 
@@ -603,7 +612,7 @@ impl PlatformDb {
                 e.app_id,
                 e.label,
                 e.kind,
-                Severity::of(e.kind, e.risk),
+                Severity::of(e.kind, e.risk, e.unrated),
                 e.actor,
                 e.message,
                 e.reason,
@@ -675,9 +684,8 @@ impl PlatformDb {
         Self::insert_version(&tx, v, VersionStatus::Refused, Some(reason), took)?;
         let e = NewEvent {
             reason: Some(reason),
-            risk: v.risk,
             person: v.person.as_deref(),
-            ..NewEvent::new(&v.app_id, &v.label, Kind::Refused, v.actor, "Deploy refused")
+            ..NewEvent::new(&v.app_id, &v.label, Kind::Refused, v.actor, "Deploy refused").rated(v.risk)
         };
         Self::write_event(&tx, &e)?;
         tx.commit()?;
@@ -705,7 +713,7 @@ impl PlatformDb {
                 message += &format!("; the group is now {}", v.group);
             }
         }
-        let e = NewEvent { risk: v.risk, person: v.person.as_deref(), ..NewEvent::new(&v.app_id, &v.label, Kind::Deployed, v.actor, &message) };
+        let e = NewEvent { person: v.person.as_deref(), ..NewEvent::new(&v.app_id, &v.label, Kind::Deployed, v.actor, &message).rated(v.risk) };
         Self::write_event(&tx, &e)?;
         // An admin making a version live ends the pause.
         if v.actor == Actor::Admin {
@@ -731,7 +739,7 @@ impl PlatformDb {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         Self::insert_version(&tx, v, VersionStatus::Waiting, Some(why), took)?;
-        let e = NewEvent { reason: Some(why), risk: v.risk, person: v.person.as_deref(), ..NewEvent::new(&v.app_id, &v.label, Kind::Held, v.actor, message) };
+        let e = NewEvent { reason: Some(why), person: v.person.as_deref(), ..NewEvent::new(&v.app_id, &v.label, Kind::Held, v.actor, message).rated(v.risk) };
         Self::write_event(&tx, &e)?;
         tx.commit()?;
         Ok(())
@@ -763,7 +771,7 @@ impl PlatformDb {
         }
         tx.execute("UPDATE versions SET status = ?2, reason = ?3 WHERE id = ?1", params![v.id, status, reason])?;
         let before = live.as_ref().filter(|_| status == Live).map(|(_, l)| l.as_str());
-        Self::write_event(&tx, &NewEvent { reason, risk, before, ..NewEvent::new(app_id, label, kind, Actor::Shell, message) })?;
+        Self::write_event(&tx, &NewEvent { reason, before, ..NewEvent::new(app_id, label, kind, Actor::Shell, message).rated(risk) })?;
         tx.commit()?;
         Ok(status == Live)
     }
@@ -874,7 +882,7 @@ impl PlatformDb {
         };
         let mut ids = vec![];
         for t in apps {
-            let e = NewEvent { reason, person, risk: t.risk, ..NewEvent::new(&t.app_id, &t.label, kind, actor, message) };
+            let e = NewEvent { reason, person, ..NewEvent::new(&t.app_id, &t.label, kind, actor, message).rated(t.risk) };
             let id = Self::write_event(&tx, &e)?;
             Self::set_switch(&tx, &t.app_id, Switch::Off, (!on).then_some(id), all)?;
             ids.push(id);
@@ -1003,11 +1011,10 @@ impl PlatformDb {
         };
         let e = NewEvent {
             reason: why.reason,
-            risk: why.risk,
             recovery_ms: why.recovery_ms,
             before: from.map(|f| f.label.as_str()),
             person: why.person,
-            ..NewEvent::new(app_id, &to.label, kind, why.actor, &message)
+            ..NewEvent::new(app_id, &to.label, kind, why.actor, &message).rated(why.risk)
         };
         let id = Self::write_event(&tx, &e)?;
         match why.actor {
@@ -1624,15 +1631,21 @@ mod tests {
         assert!(db.requests(0).unwrap().is_empty());
     }
 
-    /// One step up at high or critical risk; unrated counts as not risky.
+    /// One step up at high or critical risk, and unrated: unknown is no
+    /// safer. An event of no app has no risk.
     #[test]
     fn severity_follows_kind_and_risk() {
-        assert_eq!(Severity::of(Kind::Deployed, None), Severity::Info);
-        assert_eq!(Severity::of(Kind::Deployed, Some(69)), Severity::Info);
-        assert_eq!(Severity::of(Kind::Deployed, Some(70)), Severity::Low);
-        assert_eq!(Severity::of(Kind::Refused, Some(100)), Severity::High);
-        assert_eq!(Severity::of(Kind::AutoRolledBack, Some(30)), Severity::High);
-        assert_eq!(Severity::of(Kind::AutoRolledBack, Some(90)), Severity::Critical);
+        assert_eq!(Severity::of(Kind::Deployed, None, false), Severity::Info);
+        assert_eq!(Severity::of(Kind::Deployed, Some(69), false), Severity::Info);
+        assert_eq!(Severity::of(Kind::Deployed, Some(70), false), Severity::Low);
+        assert_eq!(Severity::of(Kind::Deployed, None, true), Severity::Low);
+        assert_eq!(Severity::of(Kind::Refused, Some(100), false), Severity::High);
+        assert_eq!(Severity::of(Kind::Refused, None, true), Severity::High);
+        assert_eq!(Severity::of(Kind::AutoRolledBack, Some(30), false), Severity::High);
+        assert_eq!(Severity::of(Kind::AutoRolledBack, Some(90), false), Severity::Critical);
+        let deployed = |risk| NewEvent::new("a", "one", Kind::Deployed, Actor::Cli, "").rated(risk);
+        assert!(deployed(None).unrated && !deployed(Some(0)).unrated);
+        assert!(!NewEvent::new("", "", Kind::Frozen, Actor::Admin, "").unrated);
         assert!(Severity::ALL.windows(2).all(|w| w[0] < w[1]));
     }
 

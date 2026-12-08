@@ -83,8 +83,8 @@ pub fn start(db: PlatformDb) -> Recorder {
                 db.record(&rows)?;
                 for u in hits.iter().map(|i| &rows[*i]) {
                     let message = format!("{} on {}", u.outcome.limit_hit().unwrap_or(u.outcome.as_str()), u.route);
-                    let new = NewEvent::new(&u.app_id, &u.label, Kind::LimitHit, Actor::Shell, &message);
-                    db.event(&NewEvent { reason: u.error.as_deref(), risk: u.risk, outcome: Some(u.outcome), ..new })?;
+                    let new = NewEvent::new(&u.app_id, &u.label, Kind::LimitHit, Actor::Shell, &message).rated(u.risk);
+                    db.event(&NewEvent { reason: u.error.as_deref(), outcome: Some(u.outcome), ..new })?;
                 }
                 anyhow::Ok(())
             };

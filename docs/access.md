@@ -181,6 +181,12 @@ score = 100 × √(1 − (1 − (l₁/10)²) × (1 − (l₂/10)²) × …)
 One grant scores its level × 10. Low levels add up to little, high ones
 to more: three grants at 1 score 17, less than one at 3 (30); three at 9
 score 99, more than one at 9 (90). Low is 0–39, Medium 40–69, High 70–89,
-Critical 90–100. A grant without a level leaves the app unrated. The admin
-screen shows each app's score, `appos hosts` the grants' levels. What a
-score means, such as who may deploy apps above 50, is up to the company.
+Critical 90–100. The admin screen shows each app's score, `appos hosts`
+the grants' levels. What a score means, such as who may deploy apps above
+50, is up to the company.
+
+A grant without a level leaves the app that holds it unrated. The admin
+screen warns about such an app, and its events count as at high risk: a
+risk nobody knows is no safer. The deploy still goes through, so that a
+missing line in the risk file stops no one from shipping. A grant that
+no app holds may stay unrated; the shell only names it when it starts.
