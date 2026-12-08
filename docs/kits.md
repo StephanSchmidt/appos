@@ -52,6 +52,13 @@ people. A file sent from a page's form comes as multipart/form-data, as it
 was sent (`KitRequest::body`, `form` empty); a body over the limit gets
 413.
 
+Some paths the web fixes in advance (RFC 8615): an OAuth server's
+metadata at `/.well-known/oauth-authorization-server`, a protected
+resource's at `/.well-known/oauth-protected-resource`. A kit may answer
+there, under a fixed name of its own after `/.well-known/`; two kits may
+have different names, never the same one. policy.csv names them by their
+first part, as any page: `p, anyone, .well-known, zettel-api`.
+
 A kit with an API in axum keeps it: a route `any("/api/*rest", ...)`
 hands `req.to_http()` to its Router and answers with
 `Reply::from_http(response)`. `appos_shell::kit` has the types (`http`,

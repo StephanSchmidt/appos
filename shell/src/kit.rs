@@ -853,10 +853,17 @@ fn packages(all: &[Registered]) -> anyhow::Result<BTreeMap<String, Package>> {
     Ok(packages)
 }
 
-/// The kits' pages: each path starts with a name, the kit's own; no two
-/// pages of one kit are the same; each needs one of the kit's grants.
+/// The first name of the paths the web gives its own meaning (RFC 8615):
+/// a kit may answer there, under a fixed name of its own after it, like
+/// `/.well-known/oauth-authorization-server`. Its policy names it as any
+/// page's first name: `.well-known`.
+pub const WELL_KNOWN: &str = ".well-known";
+
+/// The kits' pages: each path starts with a name, the kit's own (or
+/// `/.well-known/` and a name of its own); no two pages of one kit are the
+/// same; each needs one of the kit's grants.
 fn check_routes(all: &[Registered]) -> anyhow::Result<()> {
-    let mut names: HashMap<&str, usize> = HashMap::new();
+    let mut names: HashMap<String, usize> = HashMap::new();
     for (n, r) in all.iter().enumerate() {
         let mut seen: Vec<(Option<&str>, Vec<String>)> = vec![];
         for route in &r.routes {
@@ -866,9 +873,18 @@ fn check_routes(all: &[Registered]) -> anyhow::Result<()> {
             // The platform's listener has no apps: the shell's own kits may
             // take the names reserved for it there, like "admin".
             anyhow::ensure!(!route.platform || r.builtin, "page {pattern}: only the shell's own kits have pages on the platform's listener");
-            if !route.platform {
-                crate::manifest::validate_app_id(name).map_err(|e| anyhow::anyhow!("page {pattern}: it must start with a name: {e}"))?;
-            }
+            let fixed = |s: &&String| !s.starts_with(':') && !s.starts_with('*');
+            let owned = if name == WELL_KNOWN {
+                let Some(known) = route.segments.get(1).filter(fixed) else {
+                    anyhow::bail!("page {pattern}: /{WELL_KNOWN}/ takes a fixed name after it");
+                };
+                format!("{WELL_KNOWN}/{known}")
+            } else {
+                if !route.platform {
+                    crate::manifest::validate_app_id(name).map_err(|e| anyhow::anyhow!("page {pattern}: it must start with a name: {e}"))?;
+                }
+                name.to_string()
+            };
             anyhow::ensure!(r.grants.iter().any(|g| route.takes(&g.name)), "page {pattern}: {} is none of the kit's grants", route.grant);
             anyhow::ensure!(route.segments.iter().rev().skip(1).all(|s| !s.starts_with('*')), "page {pattern}: *name goes last");
             let shape = |s: &String| {
@@ -885,7 +901,7 @@ fn check_routes(all: &[Registered]) -> anyhow::Result<()> {
             let (method, shape) = (route.method.as_deref(), route.segments.iter().map(shape).collect::<Vec<_>>());
             anyhow::ensure!(!seen.iter().any(|(m, s)| *s == shape && (m.is_none() || method.is_none() || *m == method)), "page {pattern} twice");
             seen.push((method, shape));
-            anyhow::ensure!(*names.entry(name).or_insert(n) == n, "two kits have pages at /{name}");
+            anyhow::ensure!(*names.entry(owned.clone()).or_insert(n) == n, "two kits have pages at /{owned}");
         }
     }
     Ok(())
@@ -1902,6 +1918,42 @@ mod tests {
         }
         let err = kits.with(Other).err().unwrap().to_string();
         assert!(err.contains("two kits have pages at /front"), "{err}");
+    }
+
+    #[test]
+    fn a_kit_answers_under_well_known_names_of_its_own() {
+        let base = || {
+            Kits::builtin()
+                .with(Pages(vec![page("/.well-known/oauth-authorization-server", "desk-read"), page("/.well-known/desk/*rest", "desk-read")]))
+                .unwrap()
+        };
+        let kits = base();
+        let (route, ..) = kits.page("GET", &[".well-known", "oauth-authorization-server"]).unwrap();
+        assert_eq!(route.name(), ".well-known");
+        assert!(kits.page("GET", &[".well-known", "openid-configuration"]).is_none());
+        for path in ["/.well-known", "/.well-known/:name", "/.well-known/*rest"] {
+            let err = Kits::builtin().with(Pages(vec![page(path, "desk-read")])).err().unwrap().to_string();
+            assert!(err.contains("takes a fixed name after it"), "{path}: {err}");
+        }
+        struct Other(&'static str);
+        impl Kit for Other {
+            fn wit(&self) -> Vec<(String, String)> {
+                vec![("front.wit".into(), "package acme:front;\ninterface f { g: func(); }\n".into())]
+            }
+            fn grants(&self) -> Vec<Grant> {
+                vec![Grant::new("front-read", "", &["acme:front/f#g"], 1)]
+            }
+            fn link(&self, _: &mut KitLinker<'_>) -> anyhow::Result<()> {
+                Ok(())
+            }
+            fn routes(&self) -> Vec<KitRoute> {
+                vec![page(self.0, "front-read")]
+            }
+        }
+        let both = base().with(Other("/.well-known/openid-configuration")).unwrap();
+        assert!(both.page("GET", &[".well-known", "openid-configuration"]).is_some());
+        let err = base().with(Other("/.well-known/desk")).err().unwrap().to_string();
+        assert!(err.contains("two kits have pages at /.well-known/desk"), "{err}");
     }
 
     fn answer(method: &'static str) -> impl Fn(Context, KitRequest) -> Respond + Send + Sync + 'static {
