@@ -137,7 +137,11 @@ client-secret = "ACME_SECRET"
 The kit is sandboxed like an app: no files, no environment, no storage.
 It may call `config.get` and `http.fetch`, which reaches only its [http]
 hosts, over https (http only to localhost), and follows no redirects, as
-any kit's fetch. Each step runs in a
+any kit's fetch. And it may ask `people.registered(email)`, which the
+platform answers (`Platform::people`; without, every address counts): a
+sign-in that mails a code mails nobody the site doesn't know, and still
+knows nothing of how people register. One yes or no, so the kit learns no
+more of the site's people than it needs. Each step runs in a
 fresh instance with an app's fuel and memory, for at most 10 s. What it
 prints (stdout and stderr) is its log: the shell's stderr gets it at every
 step, each line after `sign-in: `. A kit

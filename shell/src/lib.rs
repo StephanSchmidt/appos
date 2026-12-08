@@ -31,6 +31,7 @@ mod usage;
 mod wasm_kit;
 mod web;
 
+pub use auth::People;
 pub use manifest::{APP_TOML, KIT_TOML, Manifest, Risk, validate_app_id, validate_grant_name};
 
 use std::future::Future;
@@ -107,17 +108,19 @@ pub struct Options {
 /// ```ignore
 /// appos_shell::Platform::new()
 ///     .kit(Crm::new(crm_db))
+///     .people(Customers::new(crm_db))
 ///     .serve(opts)
 ///     .await
 /// ```
 pub struct Platform {
     /// A mistake, like two kits offering the same grant, stops `serve`.
     kits: anyhow::Result<kit::Kits>,
+    people: Option<Arc<dyn People>>,
 }
 
 impl Default for Platform {
     fn default() -> Self {
-        Platform { kits: Ok(kit::Kits::builtin()) }
+        Platform { kits: Ok(kit::Kits::builtin()), people: None }
     }
 }
 
@@ -129,12 +132,18 @@ impl Platform {
 
     /// With one kit more.
     pub fn kit(self, kit: impl kit::Kit) -> Platform {
-        Platform { kits: self.kits.and_then(|k| k.with(kit)) }
+        Platform { kits: self.kits.and_then(|k| k.with(kit)), ..self }
+    }
+
+    /// Who registered on the site, for a sign-in kit that asks before it
+    /// mails someone (`people.registered`). Without, every address counts.
+    pub fn people(self, people: impl People) -> Platform {
+        Platform { people: Some(Arc::new(people)), ..self }
     }
 
     /// Loads the apps and serves them until the process ends.
     pub async fn serve(self, opts: Options) -> anyhow::Result<()> {
-        serve_with(opts, self.kits?).await
+        serve_with(opts, self.kits?, self.people).await
     }
 
     /// The platform's binary: `appos-shell`'s command line with this
@@ -145,10 +154,10 @@ impl Platform {
         let result = async {
             let kits = self.kits?;
             match args::parse(std::env::args().skip(1))? {
-                args::Run::Serve(opts) => serve_with(*opts, kits).await,
+                args::Run::Serve(opts) => serve_with(*opts, kits, self.people).await,
                 args::Run::Dev(mut opts) => {
                     opts.reload = Some(args::stdin_reloads());
-                    serve_with(*opts, kits).await
+                    serve_with(*opts, kits, self.people).await
                 }
                 args::Run::Contract(dirs) => {
                     let kits = wasm_kit::add_dirs(kits, &wasm_kit::kit_dirs(&dirs)?)?;
@@ -253,7 +262,7 @@ pub async fn serve(opts: Options) -> anyhow::Result<()> {
 /// Serves until SIGTERM or SIGINT, then stops (`with_grace`). The site
 /// listens on the socket systemd passes (socket activation), or else on
 /// `opts.addr`; systemd hears when the shell is ready and when it stops.
-async fn serve_with(mut opts: Options, kits: kit::Kits) -> anyhow::Result<()> {
+async fn serve_with(mut opts: Options, kits: kit::Kits, people: Option<Arc<dyn People>>) -> anyhow::Result<()> {
     let inherited = systemd_socket()?;
     check_auth(&opts, inherited.is_some())?;
     opts.risk.check(&kits)?;
@@ -288,7 +297,7 @@ async fn serve_with(mut opts: Options, kits: kit::Kits) -> anyhow::Result<()> {
     // Neither --auth nor --no-auth: the token sign-in (auth/token.rs).
     let token = (opts.auth.is_none() && !opts.no_auth).then(|| auth::session::random(24));
     let auth = match (&opts.auth, &token) {
-        (Some(path), _) => Some(auth::Auth::load(path, &origin, &opts.data, &checked)?),
+        (Some(path), _) => Some(auth::Auth::load(path, &origin, &opts.data, &checked)?.with_people(people)),
         (None, Some(secret)) => Some(auth::Auth::token(secret.clone(), &origin, &opts.data)?),
         (None, None) if opts.dev_sign_in => Some(auth::Auth::dev(&origin, &opts.data)?),
         (None, None) => None,

@@ -149,6 +149,16 @@ pub struct Auth {
     pub session_secs: i64,
 }
 
+/// The site's people, as the platform knows them: what a sign-in kit asks
+/// (`people.registered`, wit-auth/auth.wit) before it mails someone a code
+/// or a link. `Platform::people` gives it; without, every address counts
+/// as registered.
+pub trait People: Send + Sync + 'static {
+    /// Whether someone registered with `email`, in lower case. An error
+    /// fails the sign-in's step: "Sign-in isn't working right now".
+    fn registered<'a>(&'a self, email: &'a str) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<bool>> + Send + 'a>>;
+}
+
 const DEFAULT_HOURS: i64 = 8;
 const MAX_HOURS: i64 = 24 * 30;
 
@@ -202,6 +212,14 @@ impl Auth {
         };
         no_more(&table, &provider_name)?;
         Ok(Auth { provider, cookies: Cookies::new(key, origin.starts_with("https://")), session_secs })
+    }
+
+    /// With the platform's answer to who registered, for a sign-in kit.
+    pub fn with_people(mut self, people: Option<Arc<dyn People>>) -> Auth {
+        if let Provider::Kit(kit) = &mut self.provider {
+            kit.people = people;
+        }
+        self
     }
 
     /// Who sends this request.

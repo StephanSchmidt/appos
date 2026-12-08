@@ -21,9 +21,11 @@
 //! client-secret = "ACME_SECRET"
 //! ```
 //!
-//! The kit is a sandbox like an app: it may call `config.get` and
-//! `http.fetch`, and nothing else. No files, no environment, no kv; fetch
-//! only to its [http] hosts, as any kit (fetch.rs). Each step runs in a fresh instance with an app's fuel and
+//! The kit is a sandbox like an app: it may call `config.get`,
+//! `http.fetch` and `people.registered`, and nothing else. No files, no
+//! environment, no kv; fetch only to its [http] hosts, as any kit
+//! (fetch.rs); of the site's people only whether an address registered,
+//! as the platform says (auth::People). Each step runs in a fresh instance with an app's fuel and
 //! memory, for at most 10 seconds. What it prints is its log: the shell's
 //! stderr gets it at every step, each line after "sign-in: ". A kit that
 //! fails shows "sign-in unavailable"; the site goes on.
@@ -45,7 +47,7 @@ use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 
 use super::oidc::secure;
 use super::routes::{Pending, Step};
-use super::{Identity, need, take_str};
+use super::{Identity, People, need, take_str};
 use crate::fetch;
 use crate::runtime::{ALLOWED_WASI, FUEL, MEMORY, imports, is_local};
 use crate::terminal_errorln as eprintln;
@@ -55,12 +57,13 @@ wasmtime::component::bindgen!({
     path: "../wit-auth",
     imports: {
         "appos:auth/http.fetch": async | trappable,
+        "appos:auth/people.registered": async | trappable,
         default: trappable,
     },
     exports: { default: async },
 });
 
-use appos::auth::{config, http, types};
+use appos::auth::{config, http, people, types};
 pub use types::Request;
 
 /// One step of a sign-in, all fetches included.
@@ -73,7 +76,7 @@ const MAX_PAGE: usize = 256 * 1024;
 const MAX_OUTPUT: usize = 16 * 1024;
 const PACKAGE: &str = "appos:auth/";
 /// The interfaces of the sign-in world.
-const OWN: &[&str] = &["types", "config", "http"];
+const OWN: &[&str] = &["types", "config", "http", "people"];
 
 pub struct SignInKit {
     /// The kit's id, for messages.
@@ -81,6 +84,8 @@ pub struct SignInKit {
     pre: SignInPre<Ctx>,
     hosts: Arc<Vec<String>>,
     config: Arc<BTreeMap<String, String>>,
+    /// Who registered, as the platform says; none: everyone.
+    pub(super) people: Option<Arc<dyn People>>,
 }
 
 impl SignInKit {
@@ -91,7 +96,7 @@ impl SignInKit {
         let kit = need(take_str(table, "kit")?, "kit", "kit = \"sign-in\", the kit's directory")?;
         let found = crate::wasm_kit::sign_in(&dir.join(&kit), env).with_context(|| format!("kit = {kit:?}"))?;
         let pre = compile(&found.wasm).with_context(|| format!("kit {}", found.id))?;
-        Ok(SignInKit { file: found.id, pre, hosts: Arc::new(found.hosts), config: Arc::new(found.config) })
+        Ok(SignInKit { file: found.id, pre, hosts: Arc::new(found.hosts), config: Arc::new(found.config), people: None })
     }
 
     pub async fn start(&self, req: Request) -> Step {
@@ -112,6 +117,7 @@ impl SignInKit {
             limits: StoreLimitsBuilder::new().memory_size(MEMORY).table_elements(100_000).instances(100).build(),
             hosts: self.hosts.clone(),
             config: self.config.clone(),
+            people: self.people.clone(),
             deadline,
             fetches: 0,
         };
@@ -208,6 +214,7 @@ fn compile(bytes: &[u8]) -> anyhow::Result<SignInPre<Ctx>> {
     types::add_to_linker::<Ctx, HasSelf<Ctx>>(&mut linker, |c| c)?;
     config::add_to_linker::<Ctx, HasSelf<Ctx>>(&mut linker, |c| c)?;
     http::add_to_linker::<Ctx, HasSelf<Ctx>>(&mut linker, |c| c)?;
+    people::add_to_linker::<Ctx, HasSelf<Ctx>>(&mut linker, |c| c)?;
     let pre = linker.instantiate_pre(&component)?;
     SignInPre::new(pre).map_err(anyhow::Error::from).context("does not export appos:auth/provider (start and finish)")
 }
@@ -218,6 +225,7 @@ struct Ctx {
     limits: StoreLimits,
     hosts: Arc<Vec<String>>,
     config: Arc<BTreeMap<String, String>>,
+    people: Option<Arc<dyn People>>,
     deadline: Instant,
     fetches: u32,
 }
@@ -250,6 +258,14 @@ impl http::Host for Ctx {
         let left = self.deadline.saturating_duration_since(Instant::now());
         let sent = fetch::send(req, left).await?;
         Ok(sent.map(|r| http::Response { status: r.status, headers: r.headers, body: r.body }))
+    }
+}
+
+impl people::Host for Ctx {
+    async fn registered(&mut self, email: String) -> wasmtime::Result<bool> {
+        let Some(people) = &self.people else { return Ok(true) };
+        let email = email.trim().to_lowercase();
+        people.registered(&email).await.map_err(|e| wasmtime::format_err!("people.registered: {e:#}"))
     }
 }
 
@@ -334,6 +350,57 @@ mod tests {
         assert_eq!(status, StatusCode::BAD_GATEWAY);
         assert!(body.contains("Sign-in isn&#39;t working right now"), "{body}");
         assert_eq!(send(&app, get("/", "")).await.0, StatusCode::OK);
+    }
+
+    /// The platform's people: `known` registered; asking for "down@acme.com" fails.
+    struct Known(&'static str);
+
+    impl People for Known {
+        fn registered<'a>(&'a self, email: &'a str) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<bool>> + Send + 'a>> {
+            Box::pin(async move {
+                if email == "down@acme.com" {
+                    anyhow::bail!("the directory is down");
+                }
+                Ok(email == self.0)
+            })
+        }
+    }
+
+    fn ctx(people: Option<Arc<dyn People>>) -> Ctx {
+        Ctx {
+            wasi: WasiCtx::builder().build(),
+            table: ResourceTable::new(),
+            limits: StoreLimitsBuilder::new().build(),
+            hosts: Arc::new(vec![]),
+            config: Arc::new(BTreeMap::new()),
+            people,
+            deadline: Instant::now() + TIME,
+            fetches: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_kit_asks_the_platform_who_registered() {
+        use people::Host as _;
+        assert!(ctx(None).registered("anyone@acme.com".into()).await.unwrap(), "no list: everyone");
+        let mut c = ctx(Some(Arc::new(Known("ann@acme.com"))));
+        assert!(c.registered(" Ann@Acme.com ".into()).await.unwrap(), "any case");
+        assert!(!c.registered("bob@acme.com".into()).await.unwrap());
+        let down = c.registered("down@acme.com".into()).await.unwrap_err();
+        assert!(format!("{down:#}").contains("the directory is down"), "{down:#}");
+
+        let dir = kit_dir("");
+        let auth = crate::auth::Auth::parse_in(
+            &format!("provider = \"kit\"\nkit = \"{}\"", dir.path().display()),
+            "http://localhost",
+            [7; 32],
+            "127.0.0.1:8080",
+            &|_| None,
+            dir.path(),
+        )
+        .unwrap()
+        .with_people(Some(Arc::new(Known("ann@acme.com"))));
+        assert!(matches!(auth.provider, crate::auth::Provider::Kit(k) if k.people.is_some()), "the platform's people reach the kit");
     }
 
     #[test]

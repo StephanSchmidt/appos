@@ -17,7 +17,8 @@
 //
 // The shell owns the session: a kit runs only while someone signs in,
 // in a fresh sandbox per step, with no files, no environment, no storage
-// and no network but `http.fetch` to its hosts.
+// and no network but `http.fetch` to its hosts. What it may know of the
+// site's people is one answer of the platform: `people.registered`.
 //
 //   GET  /_auth/sign-in    start: show a page, or redirect to the identity
 //                          provider with `state`, `nonce`, `challenge`
@@ -104,6 +105,15 @@ interface http {
     fetch: func(req: request) -> result<response, string>;
 }
 
+/// The site's people, as the platform knows them: so a sign-in that mails
+/// a code or a link mails nobody the site doesn't know.
+interface people {
+    /// Whether someone registered on the site with `email` (any case). A
+    /// platform that keeps no list of its people answers true for every
+    /// address.
+    registered: func(email: string) -> bool;
+}
+
 interface provider {
     use types.{request, step};
 
@@ -116,6 +126,7 @@ interface provider {
 world sign-in {
     import config;
     import http;
+    import people;
 
     export provider;
 }
