@@ -1635,7 +1635,8 @@ mod tests {
             htmx: false,
             now: "2026-11-18T12:00:00Z".into(),
         };
-        runtime::call(app, handler, &req, Budget::of(&app.manifest, AdminLimits::default()), access, user, Live::default(), None).await
+        runtime::call(app, handler, &req, Budget::of(&app.manifest, AdminLimits::default()), access, user, Live::default(), None, crate::testing::english())
+            .await
     }
 
     #[tokio::test]

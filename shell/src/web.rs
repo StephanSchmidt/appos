@@ -31,6 +31,7 @@ use crate::api;
 use crate::auth::Who;
 use crate::deploy::Ask;
 use crate::kit::{ADMIN_DEPLOY, ADMIN_OFF, ADMIN_READ, ADMIN_WRITE, About, Context, Grant, KitRequest, KitRoute};
+use crate::language::{Asked, Language};
 use crate::log_filter;
 use crate::platform::{Actor, Kind, Outcome, Usage, now_ms};
 use crate::runtime::{self, LoadedApp, QUEUE_WAIT};
@@ -60,6 +61,14 @@ type S = State<Arc<Shell>>;
 pub(crate) const BODY_MAX: usize = 256 * 1024;
 
 pub fn router(shell: Arc<Shell>) -> Router {
+    // The language's prefix comes off before the routes are matched: a
+    // layer on the site's router would run after.
+    let strip = axum::middleware::from_fn_with_state(shell.clone(), crate::language::strip);
+    Router::new().fallback_service(site(shell)).layer(strip)
+}
+
+/// The site's routes, below the language's prefix.
+fn site(shell: Arc<Shell>) -> Router {
     Router::new()
         .route("/", get(home))
         .route("/assets/htmx.min.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript")], HTMX) }))
@@ -201,8 +210,8 @@ pub(crate) fn href(id: &str, path: &str) -> String {
 }
 
 /// The links of the apps that serve, by region (`Live::regions`).
-pub(crate) fn regions(shell: &Shell) -> BTreeMap<String, Vec<(String, String)>> {
-    shell.state.live(None).regions()
+pub(crate) fn regions(shell: &Shell, page: &Language) -> BTreeMap<String, Vec<(String, String)>> {
+    shell.state.live(None).regions(page)
 }
 
 /// The menu entry the page at `current` is under: of /survey and
@@ -217,9 +226,9 @@ pub(crate) fn active<'a>(links: &'a [(String, String)], current: &str) -> Option
 
 /// The shell's own frame around `main`: the brand, the menu and who is
 /// signed in above it, the "footer" links below it.
-fn layout(shell: &Shell, who: &Who, current: &str, title: &str, head: &[String], main: &str) -> String {
-    let user = user_bar(shell, who, current);
-    let regions = regions(shell);
+fn layout(shell: &Shell, who: &Who, lang: &Language, current: &str, title: &str, head: &[String], main: &str) -> String {
+    let user = user_bar(shell, who, lang, current);
+    let regions = regions(shell, lang);
     let links = |region: &str| -> String {
         let links = regions.get(region).map(Vec::as_slice).unwrap_or_default();
         let active = active(links, current);
@@ -238,15 +247,17 @@ fn layout(shell: &Shell, who: &Who, current: &str, title: &str, head: &[String],
         r#"<header class="appos-topbar"><a class="appos-brand" href="/">AppOS</a><nav>{nav}</nav>{user}</header>
 <main>{main}</main>{footer}"#
     );
-    document(shell, current, title, head, &body)
+    document(shell, lang, current, title, head, &body)
 }
 
-/// A full page: the head (the title, the app's icon, the shell's styles
-/// and htmx, then `head`) and `body`. `head` is HTML from the app; if it
-/// has a <title>, that replaces the default `title`.
-pub(crate) fn document(shell: &Shell, current: &str, title: &str, head: &[String], body: &str) -> String {
+/// A full page in its language: the head (the title, the app's icon, the
+/// page in its other languages, the shell's styles and htmx, then `head`)
+/// and `body`. `head` is HTML from the app; if it has a <title>, that
+/// replaces the default `title`. `current` is the page's place on the
+/// site, its language's prefix first.
+pub(crate) fn document(shell: &Shell, lang: &Language, current: &str, title: &str, head: &[String], body: &str) -> String {
     // The tab shows the app's icon.svg, unless the app set an icon itself.
-    let id = current.trim_start_matches('/').split('/').next().unwrap_or("");
+    let id = current.strip_prefix(lang.prefix.as_str()).unwrap_or(current).trim_start_matches('/').split('/').next().unwrap_or("");
     let has_icon = shell.state.app(id).is_some_and(|a| a.icon.is_some());
     let icon = if has_icon && !head.iter().any(|h| h.contains("rel=\"icon\"")) {
         format!("<link rel=\"icon\" href=\"/assets/icons/{}\">\n", escape(id))
@@ -255,12 +266,12 @@ pub(crate) fn document(shell: &Shell, current: &str, title: &str, head: &[String
     };
     format!(
         r#"<!doctype html>
-<html lang="en">
+<html lang="{tag}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="htmx-config" content='{{"includeIndicatorStyles":false,"responseHandling":[{{"code":"204","swap":false}},{{"code":"[23]..","swap":true}},{{"code":"409","swap":true}},{{"code":"422","swap":true}},{{"code":"[45]..","swap":false,"error":true}}]}}'>
-{title}{icon}<link rel="stylesheet" href="/assets/app.css">
+{title}{icon}{alternates}<link rel="stylesheet" href="/assets/app.css">
 <script src="/assets/htmx.min.js" defer></script>
 {head}
 </head>
@@ -268,31 +279,56 @@ pub(crate) fn document(shell: &Shell, current: &str, title: &str, head: &[String
 {body}
 </body>
 </html>"#,
+        tag = escape(&lang.tag),
         title = if head.iter().any(|h| h.contains("<title")) { String::new() } else { format!("<title>{}</title>\n", escape(title)) },
+        alternates = alternates(shell, lang),
         head = head.join("\n"),
     )
 }
 
+/// The page in each of its languages, for search engines: none for a page
+/// in one.
+fn alternates(shell: &Shell, lang: &Language) -> String {
+    lang.translations()
+        .into_iter()
+        .map(|(tag, href)| format!("<link rel=\"alternate\" hreflang=\"{}\" href=\"{}{}\">\n", escape(tag), escape(&shell.origin), escape(href)))
+        .collect()
+}
+
 /// One of the shell's own pages: a heading and a sentence.
-pub(crate) fn message(shell: &Shell, who: &Who, status: StatusCode, title: &str, text: &str) -> Response {
+pub(crate) fn message(shell: &Shell, who: &Who, lang: &Language, status: StatusCode, title: &str, text: &str) -> Response {
     let main = format!(r#"<div class="appos-page"><h1>{}</h1><p>{}</p></div>"#, escape(title), escape(text));
-    page(shell, who, status, title, &main)
+    page(shell, who, lang, status, title, &main)
 }
 
 /// One of the shell's own pages, `main` being its HTML.
-pub(crate) fn page(shell: &Shell, who: &Who, status: StatusCode, title: &str, main: &str) -> Response {
-    framed(shell, who, status, "", title, &[], main, None)
+pub(crate) fn page(shell: &Shell, who: &Who, lang: &Language, status: StatusCode, title: &str, main: &str) -> Response {
+    framed(shell, who, lang, status, "", title, &[], main, None)
 }
 
 /// A full page in the shell's frame. If the site has a layout, it also
 /// carries what layout.rs needs to put the page in the layout's frame
 /// instead.
 #[allow(clippy::too_many_arguments)]
-fn framed(shell: &Shell, who: &Who, status: StatusCode, current: &str, title: &str, head: &[String], main: &str, app: Option<&str>) -> Response {
-    let mut resp = (status, Html(layout(shell, who, current, title, head, main))).into_response();
+fn framed(
+    shell: &Shell,
+    who: &Who,
+    lang: &Language,
+    status: StatusCode,
+    current: &str,
+    title: &str,
+    head: &[String],
+    main: &str,
+    app: Option<&str>,
+) -> Response {
+    let mut resp = (status, Html(layout(shell, who, lang, current, title, head, main))).into_response();
+    if let Ok(tag) = HeaderValue::try_from(lang.tag.as_str()) {
+        resp.headers_mut().insert(header::CONTENT_LANGUAGE, tag);
+    }
     if shell.state.layout().is_some() {
         resp.extensions_mut().insert(crate::layout::Framing {
             who: who.clone(),
+            lang: lang.clone(),
             current: current.to_string(),
             title: title.to_string(),
             head: head.to_vec(),
@@ -305,17 +341,19 @@ fn framed(shell: &Shell, who: &Who, status: StatusCode, current: &str, title: &s
 
 /// The right end of the top bar: sign in, or who is signed in and sign out.
 /// Nothing without sign-in.
-fn user_bar(shell: &Shell, who: &Who, current: &str) -> String {
+fn user_bar(shell: &Shell, who: &Who, lang: &Language, current: &str) -> String {
     if shell.auth.is_none() {
         return String::new();
     }
+    let texts = lang.texts();
     match who.identity() {
         Some(id) => format!(
-            r#"<div class="appos-user"><span title="{}">{}</span><form method="post" action="{SIGN_OUT}"><button>Sign out</button></form></div>"#,
+            r#"<div class="appos-user"><span title="{}">{}</span><form method="post" action="{SIGN_OUT}"><button>{}</button></form></div>"#,
             escape(&id.email),
-            escape(&id.name)
+            escape(&id.name),
+            texts.sign_out()
         ),
-        None => format!(r#"<div class="appos-user"><a href="{}">Sign in</a></div>"#, escape(&sign_in(current))),
+        None => format!(r#"<div class="appos-user"><a href="{}">{}</a></div>"#, escape(&lang.link(&sign_in(current))), texts.sign_in()),
     }
 }
 
@@ -336,7 +374,7 @@ pub(crate) const SIGN_OUT: &str = "/_auth/sign-out";
 /// The site's home page: the page at / of the app with the grant home,
 /// as if asked at /<id>, so its links below its base work; else every app
 /// once, by name, with its icon, linking to its first menu entry.
-async fn home(State(shell): S, who: Who, mut req: Request) -> Response {
+async fn home(State(shell): S, who: Who, asked: Asked, mut req: Request) -> Response {
     if let Some(app) = shell.state.home() {
         let id = &app.manifest.app.id;
         let to = match req.uri().query() {
@@ -351,8 +389,10 @@ async fn home(State(shell): S, who: Who, mut req: Request) -> Response {
     let mut apps: Vec<(String, String, bool)> =
         shell.state.apps().iter().map(|(id, a)| (a.manifest.app.name.clone(), href(id, a.menu().next().map_or("/", |m| &m.path)), a.icon.is_some())).collect();
     apps.sort();
+    let lang = asked.shell_page(&shell.languages);
+    let texts = lang.texts();
     let list: String = if apps.is_empty() {
-        r#"<p class="appos-muted">No apps yet.</p>"#.into()
+        format!(r#"<p class="appos-muted">{}</p>"#, texts.no_apps_yet())
     } else {
         let items: String = apps
             .iter()
@@ -361,7 +401,7 @@ async fn home(State(shell): S, who: Who, mut req: Request) -> Response {
                 let img = if *icon { format!(r#"<img src="/assets/icons/{}" alt="" width="40" height="40">"#, escape(id)) } else { String::new() };
                 format!(
                     r#"<a class="appos-card" href="{}">{img}<strong>{}</strong><span class="appos-muted">{}</span></a>"#,
-                    escape(href),
+                    escape(&lang.link(href)),
                     escape(name),
                     escape(href)
                 )
@@ -369,8 +409,8 @@ async fn home(State(shell): S, who: Who, mut req: Request) -> Response {
             .collect();
         format!(r#"<div class="appos-apps">{items}</div>"#)
     };
-    let main = format!(r#"<div class="appos-page"><h1>Apps</h1>{list}</div>"#);
-    framed(&shell, &who, StatusCode::OK, "/", "Apps", &[], &main, None)
+    let main = format!(r#"<div class="appos-page"><h1>{}</h1>{list}</div>"#, texts.apps());
+    framed(&shell, &who, &lang, StatusCode::OK, &asked.site_path("/"), texts.apps(), &[], &main, None)
 }
 
 /// An app's icon.svg. The document policy also blocks trusted external
@@ -976,7 +1016,10 @@ fn kit_headers(headers: &HeaderMap, api: bool) -> Vec<(String, String)> {
 }
 
 async fn dispatch_app(shell: Arc<Shell>, who: Who, req: Request, htmx: bool) -> Response {
-    let back = back_to(&shell, &req, htmx);
+    let asked = req.extensions().get::<Asked>().cloned().unwrap_or_else(|| Asked::first(&shell.languages, req.uri().path()));
+    let lang = asked.shell_page(&shell.languages);
+    let texts = lang.texts();
+    let back = back_to(&shell, &req, &asked, htmx);
     let decoded = segments(req.uri().path());
     let segments: Vec<&str> = decoded.iter().map(String::as_str).collect();
     let kits = shell.kits.now();
@@ -986,24 +1029,28 @@ async fn dispatch_app(shell: Arc<Shell>, who: Who, req: Request, htmx: bool) -> 
         Err(e) => return e.into_response(),
     };
     if let Some((route, params, grants)) = page {
-        let back = back.unwrap_or_else(|| req.path.clone());
-        return kit_page(&shell, &who, route, params, grants, req, htmx, &back).await;
+        let back = back.unwrap_or_else(|| asked.site_path(&req.path));
+        // A kit's page is in the site's first language.
+        let lang = asked.page(&shell.languages, &[]);
+        return kit_page(&shell, &who, &lang, route, params, grants, req, htmx, &back).await;
     }
     let Some((app_id, rest)) = decoded.split_first() else {
-        return message(&shell, &who, StatusCode::NOT_FOUND, "Not found", "No such page.");
+        return message(&shell, &who, &lang, StatusCode::NOT_FOUND, texts.not_found(), texts.no_such_page());
     };
     let Some(app) = shell.state.app(app_id) else {
-        return message(&shell, &who, StatusCode::NOT_FOUND, "Not found", "No app lives here.");
+        return message(&shell, &who, &lang, StatusCode::NOT_FOUND, texts.not_found(), texts.no_app_here());
     };
+    let lang = asked.page(&shell.languages, &app.manifest.app.languages);
+    let texts = lang.texts();
     if shell.state.is_off(app_id) {
-        return turned_off(&shell, &who, &app);
+        return turned_off(&shell, &who, &lang, &app);
     }
     if let Some(kit) = shell.live().waits(&app) {
-        return waits(&shell, &who, &app, &kit);
+        return waits(&shell, &who, &lang, &app, &kit);
     }
     let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
     let Some((route, params)) = match_route(&app, req.method.as_str(), &rest) else {
-        return message(&shell, &who, StatusCode::NOT_FOUND, "Not found", "This app has no such page.");
+        return message(&shell, &who, &lang, StatusCode::NOT_FOUND, texts.not_found(), texts.app_has_no_such_page());
     };
     let request = runtime::Request {
         method: req.method.to_string(),
@@ -1011,19 +1058,19 @@ async fn dispatch_app(shell: Arc<Shell>, who: Who, req: Request, htmx: bool) -> 
         params,
         query: req.query,
         form: req.form,
-        base: format!("/{app_id}"),
+        base: format!("{}/{app_id}", asked.prefix),
         origin: shell.origin.clone(),
         htmx,
         now: chrono::Local::now().to_rfc3339(),
     };
-    let back = back.unwrap_or_else(|| format!("/{app_id}"));
-    run(&shell, &who, &app, route, request, &req.path, &back).await
+    let back = back.unwrap_or_else(|| asked.site_path(&format!("/{app_id}")));
+    run(&shell, &who, &lang, &app, route, request, &asked.site_path(&req.path), &back).await
 }
 
-/// The page to come back to after signing in: this one for a GET, the one
-/// a form or an htmx request was sent from otherwise. None if that is not
-/// on this site.
-fn back_to(shell: &Shell, req: &Request, htmx: bool) -> Option<String> {
+/// The page to come back to after signing in: this one for a GET (in the
+/// asked language), the one a form or an htmx request was sent from
+/// otherwise. None if that is not on this site.
+fn back_to(shell: &Shell, req: &Request, asked: &Asked, htmx: bool) -> Option<String> {
     let page = |name: HeaderName| {
         let url = req.headers().get(name)?.to_str().ok()?;
         url.strip_prefix(shell.origin.as_str()).filter(|p| runtime::is_local(p)).map(str::to_string)
@@ -1031,7 +1078,7 @@ fn back_to(shell: &Shell, req: &Request, htmx: bool) -> Option<String> {
     if htmx {
         page(HeaderName::from_static("hx-current-url"))
     } else if matches!(*req.method(), Method::GET | Method::HEAD) {
-        req.uri().path_and_query().map(|p| p.as_str().to_string())
+        req.uri().path_and_query().map(|p| asked.site_path(p.as_str()))
     } else {
         page(header::REFERER)
     }
@@ -1040,10 +1087,9 @@ fn back_to(shell: &Shell, req: &Request, htmx: bool) -> Option<String> {
 /// The policy doesn't let this person do what the app tried: sign in
 /// first, or a 403. htmx drops the body of a 4xx, so it is sent to the
 /// 403 page instead.
-fn denied(shell: &Shell, who: &Who, app: Option<&LoadedApp>, back: &str, htmx: bool) -> Response {
+fn denied(shell: &Shell, who: &Who, lang: &Language, app: Option<&LoadedApp>, back: &str, htmx: bool) -> Response {
     if who.identity().is_none() && shell.auth.is_some() {
-        let to: String = form_urlencoded::byte_serialize(back.as_bytes()).collect();
-        return go(&format!("/_auth/sign-in?to={to}"), htmx);
+        return go(&lang.link(&sign_in(back)), htmx);
     }
     if htmx {
         let to = match app {
@@ -1052,19 +1098,17 @@ fn denied(shell: &Shell, who: &Who, app: Option<&LoadedApp>, back: &str, htmx: b
         };
         return go(&to, htmx);
     }
-    denied_page(shell, who, app)
+    denied_page(shell, who, lang, app)
 }
 
 /// "You can't do this here", with whom to ask.
-pub(crate) fn denied_page(shell: &Shell, who: &Who, app: Option<&LoadedApp>) -> Response {
+pub(crate) fn denied_page(shell: &Shell, who: &Who, lang: &Language, app: Option<&LoadedApp>) -> Response {
+    let texts = lang.texts();
     let text = match app.map(|a| &a.manifest.app) {
-        Some(m) => match m.owner.as_deref().map(str::trim).filter(|o| !o.is_empty()) {
-            Some(owner) => format!("You can't do this in {}. If you should, ask its owner, {owner}.", m.name),
-            None => format!("You can't do this in {}.", m.name),
-        },
-        None => "You can't do this here.".to_string(),
+        Some(m) => texts.cant_in(&m.name, m.owner.as_deref().map(str::trim).filter(|o| !o.is_empty())),
+        None => texts.cant_here().to_string(),
     };
-    message(shell, who, StatusCode::FORBIDDEN, "Not allowed", &text)
+    message(shell, who, lang, StatusCode::FORBIDDEN, texts.not_allowed(), &text)
 }
 
 /// Sends the browser to `to`; htmx is told to go there itself, as it
@@ -1122,20 +1166,32 @@ fn plain(status: StatusCode, text: &str) -> Response {
     (status, [(header::CONTENT_TYPE, "text/plain; charset=utf-8")], text.to_string()).into_response()
 }
 
-fn turned_off(shell: &Shell, who: &Who, app: &LoadedApp) -> Response {
-    let name = &app.manifest.app.name;
-    message(shell, who, StatusCode::SERVICE_UNAVAILABLE, "Turned off", &format!("{name} is turned off for now. Try again later."))
+fn turned_off(shell: &Shell, who: &Who, lang: &Language, app: &LoadedApp) -> Response {
+    let texts = lang.texts();
+    message(shell, who, lang, StatusCode::SERVICE_UNAVAILABLE, texts.turned_off(), &texts.is_turned_off(&app.manifest.app.name))
 }
 
 /// The app uses a kit that doesn't serve now: it waits, like an app that
 /// is off.
-fn waits(shell: &Shell, who: &Who, app: &LoadedApp, kit: &str) -> Response {
-    let name = &app.manifest.app.name;
-    message(shell, who, StatusCode::SERVICE_UNAVAILABLE, "Waiting", &format!("{name} waits for {kit}, which it uses. Try again later."))
+fn waits(shell: &Shell, who: &Who, lang: &Language, app: &LoadedApp, kit: &str) -> Response {
+    let texts = lang.texts();
+    message(shell, who, lang, StatusCode::SERVICE_UNAVAILABLE, texts.waiting(), &texts.waits_for(&app.manifest.app.name, kit))
 }
 
 /// Runs the route's handler once a permit is free and records the usage.
-async fn run(shell: &Arc<Shell>, who: &Who, app: &LoadedApp, route: &runtime::Route, request: runtime::Request, path: &str, back: &str) -> Response {
+/// `path` is the page's place on the site, its language's prefix first.
+#[allow(clippy::too_many_arguments)]
+async fn run(
+    shell: &Arc<Shell>,
+    who: &Who,
+    lang: &Language,
+    app: &LoadedApp,
+    route: &runtime::Route,
+    request: runtime::Request,
+    path: &str,
+    back: &str,
+) -> Response {
+    let texts = lang.texts();
     let app_id = &app.manifest.app.id;
     let mut usage = Usage {
         at: now_ms(),
@@ -1159,7 +1215,7 @@ async fn run(shell: &Arc<Shell>, who: &Who, app: &LoadedApp, route: &runtime::Ro
     let Ok(Ok(permit)) = tokio::time::timeout(QUEUE_WAIT, app.concurrency.clone().acquire_owned()).await else {
         usage.queue_us = queued.elapsed().as_micros() as u64;
         shell.usage.record(usage);
-        return message(shell, who, StatusCode::SERVICE_UNAVAILABLE, "Busy", "This app is busy. Try again in a moment.");
+        return message(shell, who, lang, StatusCode::SERVICE_UNAVAILABLE, texts.busy(), texts.app_is_busy());
     };
     usage.queue_us = queued.elapsed().as_micros() as u64;
     // Turning an app off also stops requests that arrived while it was on
@@ -1168,18 +1224,18 @@ async fn run(shell: &Arc<Shell>, who: &Who, app: &LoadedApp, route: &runtime::Ro
         drop(permit);
         usage.error = Some("app was turned off while the request waited in the queue".into());
         shell.usage.record(usage);
-        return turned_off(shell, who, app);
+        return turned_off(shell, who, lang, app);
     }
     if let Some(kit) = shell.live().waits(app) {
         drop(permit);
         usage.error = Some(format!("{kit} stopped serving while the request waited in the queue"));
         shell.usage.record(usage);
-        return waits(shell, who, app, &kit);
+        return waits(shell, who, lang, app, &kit);
     }
     let access = crate::access::of(shell, who, app);
     let started = Instant::now();
     let user = crate::access::user(shell, who);
-    let (result, cost) = runtime::call(app, &route.handler, &request, shell.state.budget(app), access, user, shell.live(), None).await;
+    let (result, cost) = runtime::call(app, &route.handler, &request, shell.state.budget(app), access, user, shell.live(), None, lang.clone()).await;
     drop(permit);
     if cost.sent > 0 {
         shell.outbox.wake();
@@ -1189,7 +1245,7 @@ async fn run(shell: &Arc<Shell>, who: &Who, app: &LoadedApp, route: &runtime::Ro
 
     let resp = match result {
         Ok(page) => {
-            let mut resp = render(shell, who, app_id, &app.manifest.app.name, path, request.htmx, page);
+            let mut resp = render(shell, who, lang, app_id, &app.manifest.app.name, path, request.htmx, page);
             if !app.manifest.capabilities.media.is_empty() {
                 resp.extensions_mut().insert(Media(app.manifest.capabilities.media.clone()));
             }
@@ -1201,7 +1257,7 @@ async fn run(shell: &Arc<Shell>, who: &Who, app: &LoadedApp, route: &runtime::Ro
             println!("[{app_id}] {} ({whom})", f.error);
             usage.outcome = Outcome::Denied;
             usage.error = Some(f.error.to_string());
-            denied(shell, who, Some(app), back, request.htmx)
+            denied(shell, who, lang, Some(app), back, request.htmx)
         }
         Err(f) => {
             // The wasm backtrace has no names in a release build; the app's
@@ -1218,7 +1274,7 @@ async fn run(shell: &Arc<Shell>, who: &Who, app: &LoadedApp, route: &runtime::Ro
                     None => crate::deploy::note_failure(shell, app_id, &app.label),
                 }
             }
-            message(shell, who, StatusCode::SERVICE_UNAVAILABLE, "Unavailable", "This app is unavailable right now. The rest of the site works.")
+            message(shell, who, lang, StatusCode::SERVICE_UNAVAILABLE, texts.unavailable(), texts.app_is_unavailable())
         }
     };
     // A denial is a 403, also when it was answered with a redirect.
@@ -1238,6 +1294,7 @@ async fn run(shell: &Arc<Shell>, who: &Who, app: &LoadedApp, route: &runtime::Ro
 async fn kit_page(
     shell: &Arc<Shell>,
     who: &Who,
+    lang: &Language,
     route: &KitRoute,
     params: Vec<(String, String)>,
     grants: &[Grant],
@@ -1268,9 +1325,9 @@ async fn kit_page(
         }
         if route.on_platform() && (who.identity().is_some() || shell.auth.is_none()) {
             let text = format!("This needs {}, and policy.csv doesn't give it to you.", route.grant());
-            return message(shell, who, StatusCode::FORBIDDEN, "Not allowed", &text);
+            return message(shell, who, lang, StatusCode::FORBIDDEN, "Not allowed", &text);
         }
-        return denied(shell, who, None, back, htmx);
+        return denied(shell, who, lang, None, back, htmx);
     }
     let below = req.path.strip_prefix(&format!("/{name}")).filter(|p| !p.is_empty()).unwrap_or("/");
     let cx = Context::new(About {
@@ -1298,7 +1355,7 @@ async fn kit_page(
     let answer = tokio::spawn(route.respond(cx, request));
     let abort = answer.abort_handle();
     let failed = match tokio::time::timeout(KIT_PAGE_TIME, answer).await {
-        Ok(Ok(Ok(reply))) => return reply_of(shell, who, &name, &req.path, htmx, api, reply),
+        Ok(Ok(Ok(reply))) => return reply_of(shell, who, lang, &name, &lang.link(&req.path), htmx, api, reply),
         Ok(Ok(Err(e))) => format!("{e:#}"),
         Ok(Err(e)) => format!("the kit crashed: {e}"),
         Err(_) => {
@@ -1310,24 +1367,26 @@ async fn kit_page(
     if api {
         return plain(StatusCode::SERVICE_UNAVAILABLE, "unavailable right now");
     }
-    message(shell, who, StatusCode::SERVICE_UNAVAILABLE, "Unavailable", "This page is unavailable right now. The rest of the site works.")
+    let texts = lang.texts();
+    message(shell, who, lang, StatusCode::SERVICE_UNAVAILABLE, texts.unavailable(), texts.app_is_unavailable())
 }
 
 /// A kit page's reply in HTTP: a stream, a file, a document of its own,
 /// or a page in the layout (`render`); with the headers it asked for.
-fn reply_of(shell: &Shell, who: &Who, name: &str, path: &str, htmx: bool, api: bool, reply: crate::kit::Reply) -> Response {
+#[allow(clippy::too_many_arguments)]
+fn reply_of(shell: &Shell, who: &Who, lang: &Language, name: &str, path: &str, htmx: bool, api: bool, reply: crate::kit::Reply) -> Response {
     let status = StatusCode::from_u16(reply.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let mut resp = match (reply.stream, reply.file, reply.document, reply.redirect) {
         (Some(body), ..) => (status, body.take()).into_response(),
         (None, Some((kind, body)), ..) => match HeaderValue::try_from(kind) {
             Ok(kind) => (status, [(header::CONTENT_TYPE, kind)], body).into_response(),
             Err(_) if api => return plain(StatusCode::INTERNAL_SERVER_ERROR, "the kit sent a reply of no type"),
-            Err(_) => return message(shell, who, StatusCode::INTERNAL_SERVER_ERROR, "Kit error", "The kit sent a file of no type."),
+            Err(_) => return message(shell, who, lang, StatusCode::INTERNAL_SERVER_ERROR, "Kit error", "The kit sent a file of no type."),
         },
         (None, None, true, None) => (status, Html(reply.html.into_iter().map(|(_, h)| h).collect::<String>())).into_response(),
         (None, None, _, redirect) => {
             let page = runtime::Page { status: reply.status, redirect, head: reply.head, html: reply.html };
-            render(shell, who, name, &reply.title, path, htmx, page)
+            render(shell, who, lang, name, &reply.title, path, htmx, page)
         }
     };
     for (k, v) in reply.headers {
@@ -1343,7 +1402,8 @@ fn reply_of(shell: &Shell, who: &Who, name: &str, path: &str, htmx: bool, api: b
 
 /// A kit's page on the platform's listener (`KitRoute::platform`), like
 /// the admin screen's: as on the site, the policy first.
-async fn platform_page(State(shell): S, who: Who, req: Request) -> Response {
+async fn platform_page(State(shell): S, who: Who, asked: Asked, req: Request) -> Response {
+    let lang = asked.shell_page(&["en".into()]);
     let htmx = req.headers().get("hx-request").is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"true"));
     let back = match *req.method() {
         Method::GET | Method::HEAD => req.uri().path_and_query().map_or("/", |p| p.as_str()).to_string(),
@@ -1358,8 +1418,8 @@ async fn platform_page(State(shell): S, who: Who, req: Request) -> Response {
         Err(e) => return e.into_response(),
     };
     match page {
-        Some((route, params, grants)) => kit_page(&shell, &who, route, params, grants, req, htmx, &back).await,
-        None => message(&shell, &who, StatusCode::NOT_FOUND, "Not found", "No such page."),
+        Some((route, params, grants)) => kit_page(&shell, &who, &lang, route, params, grants, req, htmx, &back).await,
+        None => message(&shell, &who, &lang, StatusCode::NOT_FOUND, "Not found", "No such page."),
     }
 }
 
@@ -1373,7 +1433,9 @@ fn valid_name(name: &str) -> bool {
 
 /// Turns what an app or a kit's page (`app_id`) built into HTTP: a
 /// redirect, the page in the layout titled `title`, or htmx swaps.
-fn render(shell: &Shell, who: &Who, app_id: &str, title: &str, path: &str, htmx: bool, page: runtime::Page) -> Response {
+#[allow(clippy::too_many_arguments)]
+fn render(shell: &Shell, who: &Who, lang: &Language, app_id: &str, title: &str, path: &str, htmx: bool, page: runtime::Page) -> Response {
+    let texts = lang.texts();
     let status = StatusCode::from_u16(page.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
 
     if let Some(to) = page.redirect {
@@ -1382,7 +1444,7 @@ fn render(shell: &Shell, who: &Who, app_id: &str, title: &str, path: &str, htmx:
 
     if let Some((bad, _)) = page.html.iter().find(|(n, _)| !valid_name(n)) {
         eprintln!("[{app_id}] set-html name {bad:?} is not valid");
-        return message(shell, who, StatusCode::INTERNAL_SERVER_ERROR, "App error", "The app set HTML with an invalid name.");
+        return message(shell, who, lang, StatusCode::INTERNAL_SERVER_ERROR, texts.app_error(), "The app set HTML with an invalid name.");
     }
 
     if !htmx {
@@ -1391,13 +1453,14 @@ fn render(shell: &Shell, who: &Who, app_id: &str, title: &str, path: &str, htmx:
             return message(
                 shell,
                 who,
+                lang,
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "App error",
+                texts.app_error(),
                 &format!("The app set HTML named {other:?}. Full pages only take \"page\"; other names are for htmx requests."),
             );
         }
         return match page.html.iter().find(|(n, _)| n == "page") {
-            Some((_, html)) => framed(shell, who, status, path, title, &page.head, html, Some(app_id)),
+            Some((_, html)) => framed(shell, who, lang, status, path, title, &page.head, html, Some(app_id)),
             None => (status, [(header::CONTENT_TYPE, "text/html; charset=utf-8")]).into_response(),
         };
     }
@@ -1477,7 +1540,7 @@ mod tests {
             async move { crate::deploy::deploy(&shell, &bundle.pack().unwrap(), Actor::Cli).await.map(|_| ()) }
         };
         let site = router(shell.clone());
-        let sign_up = || regions(&shell).remove("sign-up");
+        let sign_up = || regions(&shell, &crate::testing::english()).remove("sign-up");
         deploy(features_bundle("asker", false)).await.unwrap();
         let (status, html) = page_at(&site, "/asker").await;
         assert_eq!(status, StatusCode::OK);
@@ -1495,6 +1558,62 @@ mod tests {
 
         shell.state.turn("joining", true, Actor::Cli, None, None).await.unwrap();
         assert!(page_at(&site, "/asker").await.1.contains("AVAILABLE"), "on again");
+    }
+
+    #[tokio::test]
+    async fn a_page_comes_in_the_language_its_address_asks_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let parts = crate::testing::parts(dir.path().to_path_buf(), Default::default());
+        let shell = Shell::new(crate::shell::Parts { languages: vec!["de".into(), "en".into()], ..parts }).unwrap();
+        let bilingual = crate::bundle::Bundle {
+            manifest: "[app]\nid = 'both'\nname = 'Both'\nversion = '1'\nowner = 'Tests'\ngroup = 'Tests'\nlanguages = ['de', 'en']\n".into(),
+            wasm: include_bytes!("testing-language.wat").to_vec(),
+            icon: None,
+            deps: None,
+            kit: None,
+        };
+        crate::deploy::deploy(&shell, &bilingual.pack().unwrap(), Actor::Cli).await.unwrap();
+        crate::deploy::deploy(&shell, &crate::testing::app_bundle("plain", "").pack().unwrap(), Actor::Cli).await.unwrap();
+        let site = router(shell.clone());
+        let get = |uri: &'static str| {
+            let site = site.clone();
+            async move {
+                let req = Request::builder().uri(uri).header(header::HOST, "localhost").body(Body::empty()).unwrap();
+                let resp = site.oneshot(req).await.unwrap();
+                let lang = resp.headers().get(header::CONTENT_LANGUAGE).map(|v| v.to_str().unwrap().to_string());
+                (resp.status(), lang, String::from_utf8(to_bytes(resp.into_body(), 1 << 20).await.unwrap().to_vec()).unwrap())
+            }
+        };
+        let hreflang = r#"<link rel="alternate" hreflang="de" href="http://localhost/both">
+<link rel="alternate" hreflang="en" href="http://localhost/en/both">"#;
+
+        let (status, lang, html) = get("/both").await;
+        assert_eq!((status, lang.as_deref()), (StatusCode::OK, Some("de")));
+        assert!(html.contains(r#"<html lang="de">"#) && html.contains("<main>de</main>"), "{html}");
+        assert!(html.contains(r#"<a href="/both" class="active">Hallo</a>"#), "the menu in German: {html}");
+        assert!(html.contains(hreflang), "{html}");
+        assert!(html.contains("/en/both\n"), "the app sees the page in English as its second alternate: {html}");
+
+        let (status, lang, html) = get("/en/both").await;
+        assert_eq!((status, lang.as_deref()), (StatusCode::OK, Some("en")));
+        assert!(html.contains(r#"<html lang="en">"#) && html.contains("<main>en</main>"), "{html}");
+        assert!(html.contains("\n/en\n"), "the prefix: {html}");
+        assert!(html.contains(r#"<a href="/en/both" class="active">Hello</a>"#), "the menu in English, its links too: {html}");
+        assert!(html.contains(hreflang), "{html}");
+
+        // An app in the site's first language alone answers in it, its
+        // links keep the asked prefix; search engines see one language.
+        let (status, lang, html) = get("/en/plain").await;
+        assert_eq!((status, lang.as_deref()), (StatusCode::OK, Some("de")));
+        assert!(html.contains(r#"<html lang="de">"#) && !html.contains("hreflang"), "{html}");
+        assert!(html.contains(r#"<a href="/en/both">Hallo</a>"#), "the page's menu in its language: {html}");
+
+        // The shell's own pages, in either.
+        assert!(get("/nothing").await.2.contains("Nicht gefunden"));
+        let (status, lang, html) = get("/en/nothing").await;
+        assert_eq!((status, lang.as_deref()), (StatusCode::NOT_FOUND, Some("en")));
+        assert!(html.contains("Not found") && html.contains(r#"<html lang="en">"#), "{html}");
+        assert_eq!(get("/en/").await.0, StatusCode::OK, "the home page in English");
     }
 
     #[tokio::test]

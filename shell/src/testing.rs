@@ -17,6 +17,11 @@ pub fn shell_with(data: PathBuf, risk: Risk) -> Arc<Shell> {
     Shell::new(parts(data, risk)).unwrap()
 }
 
+/// A page in English, the test shell's language.
+pub fn english() -> crate::language::Language {
+    crate::language::Asked::first(&["en".into()], "/").shell_page(&["en".into()])
+}
+
 /// What a test shell is made of.
 pub fn parts(data: PathBuf, risk: Risk) -> Parts {
     Parts {
@@ -33,6 +38,7 @@ pub fn parts(data: PathBuf, risk: Risk) -> Parts {
         review: None,
         auth: None,
         policy: None,
+        languages: vec!["en".into()],
     }
 }
 

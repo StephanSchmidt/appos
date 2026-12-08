@@ -14,6 +14,7 @@ mod deploy;
 pub mod deps;
 mod fetch;
 pub mod kit;
+mod language;
 mod layout;
 mod log_filter;
 mod manifest;
@@ -100,6 +101,9 @@ pub struct Options {
     /// (auth/dev.rs) with a test user filled in, so pages can be tried
     /// signed in and anonymous.
     pub dev_sign_in: bool,
+    /// The site's languages, its own first: pages in a further one are
+    /// under /<tag>/ (language.rs).
+    pub languages: Vec<String>,
 }
 
 /// A platform: the shell and its kits, what apps call besides the page
@@ -205,6 +209,7 @@ impl Options {
             policy: None,
             no_auth: true,
             dev_sign_in: true,
+            languages: vec!["en".into()],
         }
     }
 }
@@ -331,6 +336,7 @@ async fn serve_with(mut opts: Options, kits: kit::Kits, people: Option<Arc<dyn P
         review: opts.review.clone(),
         auth,
         policy,
+        languages: opts.languages.clone(),
     })?;
     access::watch(shell.clone());
     // The kits first, then the apps that use them.
@@ -540,6 +546,7 @@ mod check_auth_tests {
             policy: policy.then(|| "policy.csv".into()),
             no_auth,
             dev_sign_in: false,
+            languages: vec!["en".into()],
         };
         assert!(check_auth(&opts(true, true, false), false).is_ok());
         assert!(check_auth(&opts(false, false, true), false).is_ok());
@@ -569,6 +576,7 @@ mod check_auth_tests {
             policy: None,
             no_auth: false,
             dev_sign_in: false,
+            languages: vec!["en".into()],
         };
         for ok in [opts("127.0.0.1:8080", None, None), opts("localhost:8080", Some("[::1]:9090"), Some("http://localhost:8080"))] {
             assert!(check_auth(&ok, false).is_ok());

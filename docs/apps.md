@@ -55,6 +55,39 @@ page's Content-Security-Policy.
 `features = ["sign-up"]` under `[app]` says what the app offers the site
 by name ([layout.md](layout.md#features-instead-of-feature-flags)).
 
+## Languages
+
+A site has languages, its own first (`--languages de,en`), and an app
+offers some of them (`languages = ["de", "en"]` under `[app]`; without it,
+the site's first). The address says which: a page in a further language is
+under its tag, `/en/events`, the first has no prefix. We decided:
+
+- **The address, not the browser, picks the language.** Search engines
+  crawl without `Accept-Language` and need one address per language; a
+  link someone shares opens in the language it was sent in; nothing is
+  kept about the visitor, no cookie. The shell takes the prefix off before
+  the routes are matched, so apps and kits see their paths as always.
+- **The shell picks, the app is told.** `language::current()` is the
+  page's, and the shell writes `<html lang>`, `Content-Language` and, for
+  an app in more than one, the `hreflang` links. Apps never read headers
+  for it, so a page is a function of its request and its language, and a
+  review can try each route in each language.
+- **The choice carries on.** Asked in a language it doesn't offer, an app
+  answers in its first, but its links keep the prefix, so the next page is
+  in the asked one again. `language::alternates()` is the page in each of
+  the site's languages, for a switch in the layout.
+- **The contract grows, it doesn't change.** The language is an interface
+  of its own, and labels in other languages a function of its own
+  (`registry::add-label`, for the entry added last), not new fields of `request` or `link`: an app
+  built before keeps running on a newer shell.
+- **Texts live in the app.** The sandbox has no files, so each app carries
+  its texts in its .wasm. For Rust apps the optional crate
+  [appos-text](../text) reads Fluent files: whoever writes the texts edits
+  `.ftl` files, plurals and all, not code. It adds about 140 KB to an app,
+  which is why it is a crate of its own. The shell's own pages for
+  visitors (not found, not allowed, busy) are in German and English, the
+  admin screen in English.
+
 There is no SDK crate: bindings are generated in each app from its `wit/`,
 and the helpers (routes and modules, the request's time and dates, kv with
 JSON, form errors) are `src/appos.rs`. Both are part of the scaffold: the

@@ -63,6 +63,10 @@ pub struct AppInfo {
     /// serves, features::available(name) is true for every app.
     #[serde(default)]
     pub features: Vec<String>,
+    /// The languages its pages come in, its first first, like ["de",
+    /// "en"]; none: the site's first (language.rs).
+    #[serde(default)]
+    pub languages: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -429,6 +433,7 @@ impl Manifest {
         if self.app.features.len() > MAX_FEATURES {
             return Err(format!("[app] features: at most {MAX_FEATURES}"));
         }
+        crate::language::validate_list(&self.app.languages).map_err(|e| format!("[app] languages: {e}"))?;
         Ok(())
     }
 
@@ -626,6 +631,16 @@ mod tests {
         }
         let many = (0..=MAX_MEDIA).map(|i| format!("'m{i}.example.com'")).collect::<Vec<_>>().join(", ");
         assert!(with(&many).unwrap_err().to_string().contains("at most"));
+    }
+
+    #[test]
+    fn languages_are_tags_each_once() {
+        let with = |langs: &str| Manifest::parse(&format!("[app]\nid = 'a'\nname = 'A'\nversion = '1'\nlanguages = [{langs}]"));
+        assert_eq!(with("'de', 'en'").unwrap().app.languages, ["de", "en"]);
+        assert!(app("").app.languages.is_empty(), "none: the site's first");
+        for bad in ["'de', 'de'", "'German'", "'en/x'", "''"] {
+            assert!(with(bad).unwrap_err().to_string().contains("[app] languages"), "{bad}");
+        }
     }
 
     #[test]

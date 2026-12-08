@@ -68,16 +68,17 @@ impl Live {
         !self.off.read().contains(id) && self.waits(&app).is_none()
     }
 
-    /// The links of the apps that serve, by region, as (label, href): the
-    /// apps in the order of their ids, each app's links in the order it
-    /// added them. "nav", the menu, is always there. An app turned off, or
+    /// The links of the apps that serve, by region, as (label, href) in
+    /// the page's language and below its prefix: the apps in the order of
+    /// their ids, each app's links in the order it added them. "nav", the menu, is always there. An app turned off, or
     /// waiting for a kit, has none.
-    pub fn regions(&self) -> BTreeMap<String, Vec<(String, String)>> {
+    pub fn regions(&self, page: &crate::language::Language) -> BTreeMap<String, Vec<(String, String)>> {
         let apps = self.apps.read().clone();
         let mut regions = BTreeMap::from([(crate::runtime::NAV.to_string(), vec![])]);
         for (id, app) in apps.iter().filter(|(id, _)| self.serves(id)) {
             for link in &app.links {
-                regions.entry(link.region.clone()).or_insert_with(Vec::new).push((link.label.clone(), crate::web::href(id, &link.path)));
+                let href = page.link(&crate::web::href(id, &link.path));
+                regions.entry(link.region.clone()).or_insert_with(Vec::new).push((link.label_in(&page.tag).to_string(), href));
             }
         }
         regions

@@ -8,12 +8,14 @@ use crate::terminal_println as println;
 const USAGE: &str = "\
 PROGRAM [--addr 127.0.0.1:8080] [--platform-addr IP:PORT] [--name NAME] [--git URL]
         [--origin URL] [--data DIR] [--risk FILE] [--auth FILE --policy FILE | --no-auth]
-        [--kit DIR]... [--review COMMAND] [APP...]
+        [--kit DIR]... [--review COMMAND] [--languages de,en] [APP...]
 PROGRAM --contract    the WIT apps build against, as JSON (appos sync --shell)
 PROGRAM --fakes DIR   writes the kits' fakes into DIR, for appos dev (appos sync --shell)
 PROGRAM --dev APP...  what appos dev --shell runs: the apps, open, reloading on each line on stdin
 
 --kit DIR: a kit in Wasm, its kit.toml in DIR; once per kit
+--languages TAGS: the site's languages, its own first (default en); a page
+  in another is under /TAG/, like /en/...
 --review COMMAND: each app deploy waits until COMMAND passes (exit 0), run
   in a folder with appfuzz.toml, plan.json and the app's .wasm, e.g.
   --review 'appfuzz review --plan plan.json'
@@ -56,6 +58,7 @@ pub(crate) fn parse(mut args: impl Iterator<Item = String>) -> anyhow::Result<Ru
         policy: None,
         no_auth: false,
         dev_sign_in: false,
+        languages: vec!["en".into()],
     };
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -73,6 +76,11 @@ pub(crate) fn parse(mut args: impl Iterator<Item = String>) -> anyhow::Result<Ru
             "--fakes" => fakes = Some(PathBuf::from(value(&mut args, &arg)?)),
             "--kit" => opts.kits.push(value(&mut args, &arg)?.into()),
             "--review" => opts.review = Some(value(&mut args, &arg)?),
+            "--languages" => {
+                let tags: Vec<String> = value(&mut args, &arg)?.split(',').map(|t| t.trim().to_string()).collect();
+                crate::language::validate_list(&tags).map_err(|e| anyhow::anyhow!("--languages: {e}"))?;
+                opts.languages = tags;
+            }
             "--risk" => {
                 let path = value(&mut args, &arg)?;
                 opts.risk = crate::Risk::load(std::path::Path::new(&path))?;
@@ -140,7 +148,7 @@ mod tests {
 
     #[test]
     fn missing_values_never_fall_back_to_other_listener_settings() {
-        for flag in ["--addr", "--origin", "--platform-addr", "--git", "--name", "--data", "--risk", "--auth", "--policy", "--review"] {
+        for flag in ["--addr", "--origin", "--platform-addr", "--git", "--name", "--data", "--risk", "--auth", "--policy", "--review", "--languages"] {
             assert!(serve(["--addr", "0.0.0.0:8080", flag].into_iter().map(String::from)).is_err(), "accepted missing {flag} value");
         }
     }
@@ -164,6 +172,16 @@ mod tests {
     fn version_and_help_start_nothing() {
         for flag in ["--version", "-V", "--help", "-h"] {
             assert!(serve([flag].into_iter().map(String::from)).unwrap().is_none(), "{flag} would start the shell");
+        }
+    }
+
+    #[test]
+    fn the_site_speaks_english_unless_told_its_languages() {
+        let parse = |args: &[&str]| serve(args.iter().map(|a| a.to_string()));
+        assert_eq!(parse(&[]).unwrap().unwrap().languages, ["en"]);
+        assert_eq!(parse(&["--languages", "de, en"]).unwrap().unwrap().languages, ["de", "en"]);
+        for bad in ["de,de", "deutsch", "de,", "DE"] {
+            assert!(parse(&["--languages", bad]).is_err(), "{bad}");
         }
     }
 

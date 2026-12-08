@@ -80,6 +80,11 @@ handler in a sandbox of its own. The handler reads the page with
 | `sign-in` | while sign-in is on and nobody is signed in: where to sign in and come back |
 | `sign-out` | while someone is signed in: where to POST to sign out |
 
+The links come in the page's language and below its prefix
+([apps.md](apps.md#languages)); `language::current()` is the framed page's
+language, and `language::alternates()` the page in each of the site's
+languages, for a switch.
+
 It sets `header` and `footer` with `page::set-html` (one may be empty), and
 may add to `<head>` with `page::add-header`, e.g. its CSS. A `<title>` it
 adds names the tab instead of the page's, e.g. the page's title and the

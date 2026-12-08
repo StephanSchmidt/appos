@@ -30,8 +30,11 @@ use crate::terminal_errorln as eprintln;
 #[derive(Clone)]
 pub struct Framing {
     pub who: Who,
+    /// The page's language.
+    pub lang: crate::language::Language,
     /// The page's place on the site for the menu ("" for the shell's
-    /// messages), as the shell's frame has it.
+    /// messages), its language's prefix first, as the shell's frame has
+    /// it.
     pub current: String,
     pub title: String,
     /// What the app added to <head>.
@@ -46,7 +49,10 @@ pub struct Framing {
 /// has a layout that answers, otherwise as it is.
 pub async fn apply(State(shell): State<Arc<Shell>>, req: Request, next: Next) -> Response {
     let head_only = req.method() == Method::HEAD;
-    let path = req.uri().path().to_string();
+    let path = match req.extensions().get::<crate::language::Asked>() {
+        Some(asked) => asked.site_path(req.uri().path()),
+        None => req.uri().path().to_string(),
+    };
     let mut resp = next.run(req).await;
     let Some(framing) = resp.extensions_mut().remove::<Framing>() else { return resp };
     if head_only {
@@ -98,7 +104,7 @@ async fn framed(shell: &Arc<Shell>, app: &LoadedApp, page: &Framing, path: &str)
         params: vec![],
         query: vec![],
         form: vec![],
-        base: format!("/{app_id}"),
+        base: format!("{}/{app_id}", page.lang.prefix),
         origin: shell.origin.clone(),
         htmx: false,
         now: chrono::Local::now().to_rfc3339(),
@@ -106,7 +112,8 @@ async fn framed(shell: &Arc<Shell>, app: &LoadedApp, page: &Framing, path: &str)
     let access = crate::access::of_layout(shell, &page.who, app);
     let user = crate::access::user(shell, &page.who);
     let started = Instant::now();
-    let (result, cost) = runtime::call(app, handler, &request, shell.state.budget(app), access, user, shell.live(), Some(current(shell, page, path))).await;
+    let (result, cost) =
+        runtime::call(app, handler, &request, shell.state.budget(app), access, user, shell.live(), Some(current(shell, page, path)), page.lang.clone()).await;
     drop(permit);
     if cost.sent > 0 {
         shell.outbox.wake();
@@ -147,7 +154,7 @@ async fn framed(shell: &Arc<Shell>, app: &LoadedApp, page: &Framing, path: &str)
 
 /// What frame::current tells the layout.
 fn current(shell: &Shell, page: &Framing, path: &str) -> frame::Framed {
-    let regions = crate::web::regions(shell)
+    let regions = crate::web::regions(shell, &page.lang)
         .into_iter()
         .map(|(name, links)| {
             let active = crate::web::active(&links, &page.current).cloned();
@@ -158,7 +165,7 @@ fn current(shell: &Shell, page: &Framing, path: &str) -> frame::Framed {
     let (sign_in, sign_out) = match (&shell.auth, page.who.identity()) {
         (None, _) => (None, None),
         (Some(_), Some(_)) => (None, Some(crate::web::SIGN_OUT.to_string())),
-        (Some(_), None) => (Some(crate::web::sign_in(&page.current)), None),
+        (Some(_), None) => (Some(page.lang.link(&crate::web::sign_in(&page.current))), None),
     };
     let title = page.head.iter().find_map(|h| title_in(h)).map_or_else(|| page.title.clone(), |(_, text)| unescape(text));
     frame::Framed { path: path.to_string(), title, app: page.app.clone(), regions, sign_in, sign_out }
@@ -202,7 +209,7 @@ fn wrap(shell: &Shell, page: &Framing, answer: runtime::Page) -> Result<String, 
     };
     let head: Vec<String> = answer.head.into_iter().chain(page.head.iter().map(without_title)).filter(|h| !h.is_empty()).collect();
     let body = format!("{header}\n<main>{}</main>\n{footer}", page.main);
-    Ok(crate::web::document(shell, &page.current, &page.title, &head, &body))
+    Ok(crate::web::document(shell, &page.lang, &page.current, &page.title, &head, &body))
 }
 
 #[cfg(test)]
@@ -304,8 +311,15 @@ mod tests {
         let parts = crate::testing::parts(dir.path().join("data"), Default::default());
         let shell = Shell::new(crate::shell::Parts { auth: Some(auth), ..parts }).unwrap();
         deploy(&shell, layout_bundle("site", "'layout'", SET_LAYOUT, true)).await.unwrap();
-        let page =
-            Framing { who: Who::default(), current: "/site/about".into(), title: "Site".into(), head: vec![], main: String::new(), app: Some("site".into()) };
+        let page = Framing {
+            who: Who::default(),
+            lang: crate::testing::english(),
+            current: "/site/about".into(),
+            title: "Site".into(),
+            head: vec![],
+            main: String::new(),
+            app: Some("site".into()),
+        };
         let framed = current(&shell, &page, "/site/about");
         let regions: Vec<_> = framed
             .regions
@@ -325,6 +339,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let shell = crate::testing::shell(dir.path().to_path_buf());
         let page = Framing {
+            lang: crate::testing::english(),
             who: Who::default(),
             current: "/test".into(),
             title: "Test".into(),

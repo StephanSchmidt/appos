@@ -73,7 +73,8 @@ change as it grows.
 
 Each section also prints on its own: appos guide <section>, one of files,
 lifecycle, request, page, templates, htmx, forms, storage, users, errors,
-styles, layout, features, rules, git, dev, testing, typescript, java, kits.
+styles, layout, languages, features, rules, git, dev, testing, typescript,
+java, kits.
 
 FILES (as appos new creates them)
   app.toml             id, name, version, owner (who to ask about the app,
@@ -353,6 +354,24 @@ LAYOUT
   name, a status, a redirect, a panic) and the page shows in the shell's
   frame. One app frames the site at a time: a deploy of a second one is
   refused.
+
+LANGUAGES
+  A site has languages, its own first (the shell's --languages de,en); a
+  page in another is under its tag: /en/events. An app names the ones it
+  offers in app.toml, its first first:
+      [app]
+      languages = ["de", "en"]
+  language::current() is the page's ("de"); the shell writes <html lang>.
+  Links below req.base keep the language; to another app's page:
+      site_url("/sign-up")         // "/en/sign-up" on an English page
+  A menu entry or link in another language, right after add_menu/add_link:
+      registry::add_label("en", "Plan");
+  Texts: the crate appos-text, Fluent files in the .wasm:
+      const TEXTS: Catalog = &[("de", include_str!("../locales/de.ftl")),
+                               ("en", include_str!("../locales/en.ftl"))];
+      let t = Texts::new(TEXTS, &language::current());
+  In a template {{ t.text("title") }}, with markup {{ t.html("intro")|safe }}.
+  A layout's switch: language::alternates(), the page in each language.
 
 FEATURES
   Instead of a feature flag, an app: what it offers is there while it
@@ -906,8 +925,8 @@ const HELP_GUIDE: &str = "appos guide [section]
 
 Prints how apps work: routes, the page, htmx, storage, styles, rules.
 With a section, only that one: files, lifecycle, request, page, templates,
-htmx, forms, storage, users, errors, styles, layout, features, rules, git,
-dev, testing, typescript, java, kits.
+htmx, forms, storage, users, errors, styles, layout, languages, features,
+rules, git, dev, testing, typescript, java, kits.
 ";
 
 /// A command's help, for `appos <command> --help`.
@@ -950,6 +969,7 @@ const SECTIONS: &[(&str, &str)] = &[
     ("errors", "ERRORS"),
     ("styles", "STYLES"),
     ("layout", "LAYOUT"),
+    ("languages", "LANGUAGES"),
     ("features", "FEATURES"),
     ("rules", "RULES"),
     ("git", "GIT"),

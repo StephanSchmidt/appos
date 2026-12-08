@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use super::session::Cookies;
 use super::session::{SESSION, SIGN_IN, SIGN_IN_SECS, random};
 use super::{Auth, Identity, Provider, Site, Who, dev, sign_in_kit};
+use crate::language::{Asked, Language};
 use crate::shell::Shell;
 use crate::web::{self, pairs};
 
@@ -67,12 +68,14 @@ pub fn local_or_home(to: Option<&str>) -> String {
     to.filter(|t| crate::runtime::is_local(t)).unwrap_or("/").to_string()
 }
 
-fn no_sign_in(shell: &Shell, who: &Who) -> Response {
-    web::message(shell, who, StatusCode::NOT_FOUND, "Not found", "This site has no sign-in.")
+fn no_sign_in(shell: &Shell, who: &Who, lang: &Language) -> Response {
+    let texts = lang.texts();
+    web::message(shell, who, lang, StatusCode::NOT_FOUND, texts.not_found(), texts.no_sign_in())
 }
 
-async fn start(State(shell): State<Arc<Shell>>, Extension(site): Extension<Site>, who: Who, RawQuery(query): RawQuery) -> Response {
-    let Some(auth) = &shell.auth else { return no_sign_in(&shell, &who) };
+async fn start(State(shell): State<Arc<Shell>>, Extension(site): Extension<Site>, who: Who, asked: Asked, RawQuery(query): RawQuery) -> Response {
+    let lang = asked.shell_page(&shell.languages);
+    let Some(auth) = &shell.auth else { return no_sign_in(&shell, &who, &lang) };
     let cookies = auth.cookies.on(&site.0);
     let query = pairs(query.as_deref());
     let to = local_or_home(query.iter().find(|(k, _)| k == "to").map(|(_, v)| v.as_str()));
@@ -84,13 +87,14 @@ async fn start(State(shell): State<Arc<Shell>>, Extension(site): Extension<Site>
         Provider::Kit(p) => p.start(sign_in_kit::request(&pending, &site.0, "GET", "/_auth/sign-in", query, vec![])).await,
         Provider::Token(t) => t.start(&query),
     };
-    let mut resp = respond(&shell, auth, &site, &who, &pending, step);
+    let mut resp = respond(&shell, auth, &site, &who, &lang, &pending, step);
     resp.headers_mut().append(header::SET_COOKIE, cookies.set(SIGN_IN, &pending, SIGN_IN_SECS));
     resp
 }
 
-async fn form(State(shell): State<Arc<Shell>>, Extension(site): Extension<Site>, who: Who, headers: HeaderMap, body: Bytes) -> Response {
-    let Some(auth) = &shell.auth else { return no_sign_in(&shell, &who) };
+async fn form(State(shell): State<Arc<Shell>>, Extension(site): Extension<Site>, who: Who, asked: Asked, headers: HeaderMap, body: Bytes) -> Response {
+    let lang = asked.shell_page(&shell.languages);
+    let Some(auth) = &shell.auth else { return no_sign_in(&shell, &who, &lang) };
     let Some(pending) = auth.cookies.read::<Pending>(&headers, SIGN_IN) else { return start_over() };
     let form = pairs(std::str::from_utf8(&body).ok());
     let step = match &auth.provider {
@@ -99,22 +103,38 @@ async fn form(State(shell): State<Arc<Shell>>, Extension(site): Extension<Site>,
         Provider::Token(t) => t.form(&form),
         Provider::Header(_) | Provider::Oidc(_) => Step::Refuse("This sign-in has no form.".into()),
     };
-    respond(&shell, auth, &site, &who, &pending, step)
+    respond(&shell, auth, &site, &who, &lang, &pending, step)
 }
 
-async fn callback(State(shell): State<Arc<Shell>>, Extension(site): Extension<Site>, who: Who, headers: HeaderMap, RawQuery(query): RawQuery) -> Response {
-    let Some(auth) = &shell.auth else { return no_sign_in(&shell, &who) };
+async fn callback(
+    State(shell): State<Arc<Shell>>,
+    Extension(site): Extension<Site>,
+    who: Who,
+    asked: Asked,
+    headers: HeaderMap,
+    RawQuery(query): RawQuery,
+) -> Response {
+    let lang = asked.shell_page(&shell.languages);
+    let Some(auth) = &shell.auth else { return no_sign_in(&shell, &who, &lang) };
     let Some(pending) = auth.cookies.read::<Pending>(&headers, SIGN_IN) else { return start_over() };
     let query = pairs(query.as_deref());
     if query.iter().find(|(k, _)| k == "state").map(|(_, v)| v.as_str()) != Some(pending.state.as_str()) {
-        return respond(&shell, auth, &site, &who, &pending, Step::Refuse("This sign-in link is not the one this browser started. Sign in again.".into()));
+        return respond(
+            &shell,
+            auth,
+            &site,
+            &who,
+            &lang,
+            &pending,
+            Step::Refuse("This sign-in link is not the one this browser started. Sign in again.".into()),
+        );
     }
     let step = match &auth.provider {
         Provider::Oidc(o) => o.callback(&query, &pending, &site.0).await,
         Provider::Kit(p) => p.finish(sign_in_kit::request(&pending, &site.0, "GET", "/_auth/callback", query, vec![])).await,
         Provider::Dev | Provider::Header(_) | Provider::Token(_) => Step::Refuse("This sign-in has no callback.".into()),
     };
-    respond(&shell, auth, &site, &who, &pending, step)
+    respond(&shell, auth, &site, &who, &lang, &pending, step)
 }
 
 async fn sign_out(State(shell): State<Arc<Shell>>, Extension(site): Extension<Site>) -> Response {
@@ -126,10 +146,14 @@ async fn sign_out(State(shell): State<Arc<Shell>>, Extension(site): Extension<Si
 
 /// The 403 page for htmx requests the policy denied (web.rs `denied`).
 /// It works without sign-in too: a policy can deny anyone.
-async fn denied(State(shell): State<Arc<Shell>>, who: Who, RawQuery(query): RawQuery) -> Response {
+async fn denied(State(shell): State<Arc<Shell>>, who: Who, asked: Asked, RawQuery(query): RawQuery) -> Response {
     let query = pairs(query.as_deref());
     let app = query.iter().find(|(k, _)| k == "app").and_then(|(_, id)| shell.state.app(id));
-    web::denied_page(&shell, &who, app.as_deref())
+    let lang = match &app {
+        Some(app) => asked.page(&shell.languages, &app.manifest.app.languages),
+        None => asked.shell_page(&shell.languages),
+    };
+    web::denied_page(&shell, &who, &lang, app.as_deref())
 }
 
 /// The sign-in cookie expired or never came: begin again.
@@ -145,10 +169,11 @@ pub fn see_other(to: &str) -> Response {
     resp
 }
 
-fn respond(shell: &Shell, auth: &Auth, site: &Site, who: &Who, pending: &Pending, step: Step) -> Response {
+fn respond(shell: &Shell, auth: &Auth, site: &Site, who: &Who, lang: &Language, pending: &Pending, step: Step) -> Response {
     let cookies = auth.cookies.on(&site.0);
+    let texts = lang.texts();
     match step {
-        Step::Page(html) => web::page(shell, who, StatusCode::OK, "Sign in", &format!(r#"<div class="appos-page">{html}</div>"#)),
+        Step::Page(html) => web::page(shell, who, lang, StatusCode::OK, texts.sign_in(), &format!(r#"<div class="appos-page">{html}</div>"#)),
         Step::Redirect(to) => see_other(&to),
         Step::Done(id) => {
             let mut resp = see_other(&pending.to);
@@ -157,8 +182,8 @@ fn respond(shell: &Shell, auth: &Auth, site: &Site, who: &Who, pending: &Pending
             h.append(header::SET_COOKIE, cookies.clear(SIGN_IN));
             resp
         }
-        Step::Refuse(why) => ended(web::message(shell, who, StatusCode::FORBIDDEN, "Not signed in", &why), &cookies),
-        Step::Unavailable(why) => ended(web::message(shell, who, StatusCode::BAD_GATEWAY, "Sign-in unavailable", &why), &cookies),
+        Step::Refuse(why) => ended(web::message(shell, who, lang, StatusCode::FORBIDDEN, texts.not_signed_in(), &why), &cookies),
+        Step::Unavailable(why) => ended(web::message(shell, who, lang, StatusCode::BAD_GATEWAY, texts.sign_in_unavailable(), &why), &cookies),
     }
 }
 

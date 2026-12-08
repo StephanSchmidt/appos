@@ -178,7 +178,7 @@ pub(crate) fn manifest(text: &str) -> anyhow::Result<Manifest> {
     let About { id, name, version, owner, group, wasm, wit, commands, fake } = toml.kit;
     let offers = Offers { grants, commands, wit, fake, hosts, config: toml.config, config_env: toml.config_env };
     Ok(Manifest {
-        app: AppInfo { id, name, version, owner, group, wasm, features: vec![] },
+        app: AppInfo { id, name, version, owner, group, wasm, features: vec![], languages: vec![] },
         capabilities: toml.capabilities,
         limits: toml.limits,
         data: vec![],
@@ -903,7 +903,7 @@ mod tests {
             htmx: false,
             now: "2026-11-18T12:00:00Z".into(),
         };
-        runtime::call(app, handler, &req, Budget::of(&app.manifest, AdminLimits::default()), Access::ALL, user, live, None).await
+        runtime::call(app, handler, &req, Budget::of(&app.manifest, AdminLimits::default()), Access::ALL, user, live, None, crate::testing::english()).await
     }
 
     fn ann() -> User {

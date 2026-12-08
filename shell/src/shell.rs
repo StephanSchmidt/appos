@@ -48,6 +48,8 @@ pub struct Shell {
     pub review: Option<String>,
     /// Reviews run one at a time.
     pub reviews: tokio::sync::Semaphore,
+    /// The site's languages, its own first (language.rs).
+    pub languages: Vec<String>,
 }
 
 /// What a shell is made of.
@@ -66,6 +68,7 @@ pub struct Parts {
     pub review: Option<String>,
     pub auth: Option<Auth>,
     pub policy: Option<Arc<Policies>>,
+    pub languages: Vec<String>,
 }
 
 impl Shell {
@@ -102,6 +105,7 @@ impl Shell {
             loads: tokio::sync::Semaphore::new(1),
             review: p.review,
             reviews: tokio::sync::Semaphore::new(1),
+            languages: p.languages,
         }))
     }
 

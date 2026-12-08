@@ -46,7 +46,7 @@ wasmtime::component::bindgen!({
 });
 
 pub use appos::framework::frame;
-use appos::framework::{features, log, page, registry, types};
+use appos::framework::{features, language, log, page, registry, types};
 pub use types::Request;
 
 /// Instructions one request may execute.
@@ -136,7 +136,7 @@ pub const MAX_DEPTH: u32 = 4;
 
 pub(crate) const FRAMEWORK: &str = "appos:framework/";
 /// Interfaces every app may import without a grant.
-pub(crate) const ALWAYS: &[&str] = &["types", "registry", "features", "log", "page", "handler"];
+pub(crate) const ALWAYS: &[&str] = &["types", "registry", "features", "language", "log", "page", "handler"];
 /// WASI interfaces apps may import. They are backed by an empty context.
 pub(crate) const ALLOWED_WASI: &[&str] = &["wasi:io/", "wasi:clocks/", "wasi:random/", "wasi:cli/"];
 
@@ -159,9 +159,20 @@ impl Route {
 #[derive(Debug, Clone)]
 pub struct Link {
     pub region: String,
+    /// In the app's first language.
     pub label: String,
     /// Below the app's base.
     pub path: String,
+    /// The label in the app's other languages (registry::add-label): the
+    /// language tag and the label.
+    pub labels: Vec<(String, String)>,
+}
+
+impl Link {
+    /// The label in `lang`, else in the app's first language.
+    pub fn label_in(&self, lang: &str) -> &str {
+        self.labels.iter().find(|(l, _)| l == lang).map_or(&self.label, |(_, label)| label)
+    }
 }
 
 /// The region of the menu entries.
@@ -273,6 +284,8 @@ pub struct Ctx {
     /// The page a layout frames, for frame::current: set when the shell
     /// starts the layout's handler.
     pub(crate) frame: Option<frame::Framed>,
+    /// The page's language, for language::*: set for a request.
+    language: Option<crate::language::Language>,
 }
 
 impl Phase {
@@ -492,6 +505,7 @@ pub async fn load(engine: &Engine, db: Db, kits: &Kits, app: &Checked, data: &Pa
     features::add_to_linker::<Ctx, HasSelf<Ctx>>(&mut linker, |c| c)?;
     log::add_to_linker::<Ctx, HasSelf<Ctx>>(&mut linker, |c| c)?;
     page::add_to_linker::<Ctx, HasSelf<Ctx>>(&mut linker, |c| c)?;
+    language::add_to_linker::<Ctx, HasSelf<Ctx>>(&mut linker, |c| c)?;
     if manifest.is_kit() {
         crate::fetch::http::add_to_linker::<Ctx, HasSelf<Ctx>>(&mut linker, |c| c)?;
     }
@@ -612,6 +626,7 @@ fn new_store(engine: &Engine, id: &str, db: Db, phase: Phase, budget: Budget, ki
         hosts: kit.map(|k| k.hosts.clone()).unwrap_or_default(),
         waits: false,
         frame: None,
+        language: None,
     };
     let mut store = Store::new(engine, ctx);
     store.limiter(|c| c);
@@ -638,6 +653,7 @@ pub async fn call(
     user: Option<User>,
     live: Live,
     frame: Option<frame::Framed>,
+    language: crate::language::Language,
 ) -> (Result<Page, Failed>, Cost) {
     let deadline = Instant::now() + budget.time;
     let Some(pre) = &app.pre else {
@@ -669,7 +685,7 @@ pub async fn call(
                 Err(_) => return (Err(timeout()), cost),
             }
         };
-        let (result, mut ctx, fuel) = run_once(app, pre, handler, req, deadline, budget, access, &cx, frame.as_ref()).await;
+        let (result, mut ctx, fuel) = run_once(app, pre, handler, req, deadline, budget, access, &cx, frame.as_ref(), &language).await;
         cost.fuel = fuel;
         cost.io = ctx.io_used;
         let page = match result {
@@ -715,6 +731,7 @@ async fn run_once(
     access: Access,
     cx: &Context,
     frame: Option<&frame::Framed>,
+    language: &crate::language::Language,
 ) -> (Result<Page, Failed>, Ctx, u64) {
     let page = Page { status: 200, redirect: None, head: vec![], html: vec![] };
     let phase = Phase::Start { page, done: false };
@@ -723,6 +740,7 @@ async fn run_once(
     store.data_mut().access = access;
     store.data_mut().context = Some(cx.clone());
     store.data_mut().frame = frame.cloned();
+    store.data_mut().language = Some(language.clone());
     let ran = timeout_at(deadline, async {
         let instance = pre.instantiate_async(&mut store).await?;
         instance.appos_framework_handler().call_start(&mut store, handler, req).await
@@ -1039,11 +1057,47 @@ impl registry::Host for Ctx {
         Ok(())
     }
 
+    fn add_label(&mut self, lang: String, label: String) -> wasmtime::Result<()> {
+        self.in_init("registry::add_label")?;
+        crate::language::validate_tag(&lang).map_err(|e| wasmtime::format_err!("registry::add-label: {e}"))?;
+        self.host_allocation(lang.len() + label.len(), 0)?;
+        let Phase::Init { links, .. } = &mut self.phase else { return Ok(()) };
+        let Some(link) = links.last_mut() else {
+            return Err(wasmtime::format_err!("registry::add-label: add a menu entry or link first"));
+        };
+        link.labels.retain(|(l, _)| *l != lang);
+        link.labels.push((lang, label));
+        Ok(())
+    }
+
     fn links(&mut self, region: String) -> wasmtime::Result<Vec<registry::Link>> {
         valid_region(&region)?;
-        let mut regions = self.serving("registry::links")?.regions();
+        let language = self.language("registry::links")?;
+        let mut regions = self.serving("registry::links")?.regions(&language);
         let links = regions.remove(&region).unwrap_or_default();
         Ok(links.into_iter().map(|(label, href)| registry::Link { label, href }).collect())
+    }
+}
+
+impl Ctx {
+    /// The page's language: only while handling a request.
+    fn language(&self, what: &str) -> wasmtime::Result<crate::language::Language> {
+        self.language.clone().ok_or_else(|| wasmtime::format_err!("{what} can only be called while handling a request"))
+    }
+}
+
+impl language::Host for Ctx {
+    fn current(&mut self) -> wasmtime::Result<String> {
+        Ok(self.language("language::current")?.tag)
+    }
+
+    fn prefix(&mut self) -> wasmtime::Result<String> {
+        Ok(self.language("language::prefix")?.prefix)
+    }
+
+    fn alternates(&mut self) -> wasmtime::Result<Vec<language::Alternate>> {
+        let alternates = self.language("language::alternates")?.alternates;
+        Ok(alternates.into_iter().map(|(lang, href)| language::Alternate { lang, href }).collect())
     }
 }
 
@@ -1059,7 +1113,7 @@ impl Ctx {
         self.host_allocation(region.len() + label.len() + path.len() + size_of::<Link>(), 0)?;
         valid_path(&path)?;
         if let Phase::Init { links, .. } = &mut self.phase {
-            links.push(Link { region, label, path });
+            links.push(Link { region, label, path, labels: vec![] });
         }
         Ok(())
     }

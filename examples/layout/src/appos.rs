@@ -20,6 +20,14 @@
 //! full page `start` gets "layout": it reads the page with
 //! `frame::current()` and sets "header" and "footer".
 //!
+//! An app in more than one language names them in app.toml
+//! (`languages = ["de", "en"]`); a page in another than the site's first is
+//! under /<tag>/. `language::current()` is the page's, and
+//! `registry::add_label("en", "Plan")` gives the menu entry or link added
+//! last its label in another language. Links below `base` keep the language; a link
+//! to another app's page is `site_url("/sign-up")`. The crate appos-text
+//! reads Fluent files for the texts.
+//!
 //! Templates are Askama, in `templates/`. A `{% block name %}` doubles as the
 //! fragment `name`: list it in `blocks = [...]` and render it with `as_name()`.
 
@@ -41,6 +49,10 @@ pub use self::appos::framework::features;
 /// the handler `registry::set_layout` named.
 #[allow(unused_imports)]
 pub use self::appos::framework::frame;
+/// The page's language: `language::current()`, like "de"; the page in the
+/// site's other languages, for a switch: `language::alternates()`.
+#[allow(unused_imports)]
+pub use self::appos::framework::language;
 pub use self::appos::framework::types::Request;
 /// Who is signed in: `users::current()`, with the grant user-read.
 #[allow(unused_imports)]
@@ -198,6 +210,13 @@ impl Request {
         };
         [&self.base, separator, path]
     }
+}
+
+/// A link to a page on the site in the page's language, for another app's
+/// page: `site_url("/sign-up")` -> "/en/sign-up" on a page in English, if
+/// the site's first language is another.
+pub fn site_url(path: &str) -> String {
+    language::prefix() + path
 }
 
 /// Percent-encodes a query value.

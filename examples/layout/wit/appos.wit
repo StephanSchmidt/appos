@@ -62,6 +62,10 @@ interface registry {
     /// header and "footer" at the bottom. A region's name: lowercase
     /// letters, digits and "-".
     add-link: func(region: string, label: string, path: string);
+    /// The label of the menu entry or link this app added last, in
+    /// `lang`, another of app.toml's `languages`; the one add-menu or
+    /// add-link gave is in the first.
+    add-label: func(lang: string, label: string);
     /// This app frames every page of the site: for each full page the
     /// shell starts `handler`, which reads the page with frame.current and
     /// sets "header" and "footer" (and may add to <head>, its <title>
@@ -128,6 +132,31 @@ interface frame {
     }
 
     current: func() -> framed;
+}
+
+/// The page's language. A site has languages, its own first; a page in
+/// another is under /<tag>/, like /en/events. An app offers some of them
+/// (app.toml's `languages`, else the site's first). Only callable while
+/// handling a request; in a layout's handler, the framed page's.
+interface language {
+    record alternate {
+        /// A language tag, like "de".
+        lang: string,
+        /// This page in it, like "/en/events/new".
+        href: string,
+    }
+
+    /// The page's language: the one its address asks for if the app
+    /// offers it, else the app's first.
+    current: func() -> string;
+    /// Where the site's paths start in the language the address asks
+    /// for: "" for the site's first, else like "/en". Links below the
+    /// app's base have it; a link to another app's page gets it, like
+    /// prefix + "/sign-up".
+    prefix: func() -> string;
+    /// This page in each language the app offers, in app.toml's order:
+    /// for a switch between them. One for an app with one language.
+    alternates: func() -> list<alternate>;
 }
 
 /// The page for the current request. Only callable during `start`.
@@ -223,6 +252,7 @@ world app {
     import kv;
     import users;
     import frame;
+    import language;
     // The platform's kits: appos new and appos sync add their interfaces.
 
     export handler;
