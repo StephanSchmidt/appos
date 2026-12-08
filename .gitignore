@@ -32,6 +32,10 @@ appos-data/
 !/cli/build.rs
 !/cli/src/**
 
+# appos-text: texts in the page's language for Rust apps (Fluent).
+!/text/Cargo.toml
+!/text/src/**
+
 # The hello world every `appos new` starts from. cli/build.rs embeds every
 # file in it, so a file added there needs its line here too.
 !/cli/template/.gitignore

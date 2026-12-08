@@ -1,0 +1,16 @@
+# Texts in the page's language for Rust apps, from Fluent files the app
+# carries in its .wasm: optional, so an app in one language doesn't grow.
+[package]
+name = "appos-text"
+version = "0.1.0"
+edition = "2024"
+rust-version.workspace = true
+license = "MIT"
+
+[dependencies]
+fluent-bundle = "0.16"
+fluent-syntax = "0.12"
+unic-langid = "0.9"
+
+[lints]
+workspace = true
