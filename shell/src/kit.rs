@@ -859,9 +859,14 @@ fn packages(all: &[Registered]) -> anyhow::Result<BTreeMap<String, Package>> {
 /// page's first name: `.well-known`.
 pub const WELL_KNOWN: &str = ".well-known";
 
+/// The site's icon at the root, where browsers, search engines and
+/// assistants look without reading a page: a kit may answer
+/// `/favicon.ico`, that one page. Its policy names it `favicon.ico`.
+pub const FAVICON: &str = "favicon.ico";
+
 /// The kits' pages: each path starts with a name, the kit's own (or
-/// `/.well-known/` and a name of its own); no two pages of one kit are the
-/// same; each needs one of the kit's grants.
+/// `/.well-known/` and a name of its own, or `/favicon.ico`); no two pages
+/// of one kit are the same; each needs one of the kit's grants.
 fn check_routes(all: &[Registered]) -> anyhow::Result<()> {
     let mut names: HashMap<String, usize> = HashMap::new();
     for (n, r) in all.iter().enumerate() {
@@ -879,6 +884,9 @@ fn check_routes(all: &[Registered]) -> anyhow::Result<()> {
                     anyhow::bail!("page {pattern}: /{WELL_KNOWN}/ takes a fixed name after it");
                 };
                 format!("{WELL_KNOWN}/{known}")
+            } else if name == FAVICON {
+                anyhow::ensure!(route.segments.len() == 1, "page {pattern}: /{FAVICON} is one page, nothing after it");
+                name.to_string()
             } else {
                 if !route.platform {
                     crate::manifest::validate_app_id(name).map_err(|e| anyhow::anyhow!("page {pattern}: it must start with a name: {e}"))?;
@@ -1918,6 +1926,17 @@ mod tests {
         }
         let err = kits.with(Other).err().unwrap().to_string();
         assert!(err.contains("two kits have pages at /front"), "{err}");
+    }
+
+    #[test]
+    fn a_kit_answers_the_sites_icon_at_the_root() {
+        let kits = Kits::builtin().with(Pages(vec![page("/favicon.ico", "desk-read")])).unwrap();
+        let (route, ..) = kits.page("GET", &["favicon.ico"]).unwrap();
+        assert_eq!(route.name(), "favicon.ico");
+        let err = Kits::builtin().with(Pages(vec![page("/favicon.ico/*rest", "desk-read")])).err().unwrap().to_string();
+        assert!(err.contains("one page, nothing after it"), "{err}");
+        let err = Kits::builtin().with(Pages(vec![page("/robots.txt", "desk-read")])).err().unwrap().to_string();
+        assert!(err.contains("it must start with a name"), "{err}");
     }
 
     #[test]

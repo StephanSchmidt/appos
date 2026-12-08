@@ -59,6 +59,10 @@ there, under a fixed name of its own after `/.well-known/`; two kits may
 have different names, never the same one. policy.csv names them by their
 first part, as any page: `p, anyone, .well-known, zettel-api`.
 
+The same for the site's icon: browsers, search engines and assistants
+ask for `/favicon.ico` without reading a page, so a kit may answer it,
+that one page; `p, anyone, favicon.ico, <grant>`.
+
 A kit with an API in axum keeps it: a route `any("/api/*rest", ...)`
 hands `req.to_http()` to its Router and answers with
 `Reply::from_http(response)`. `appos_shell::kit` has the types (`http`,

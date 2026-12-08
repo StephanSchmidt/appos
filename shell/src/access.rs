@@ -356,7 +356,7 @@ fn doing(grant: &str) -> &'static str {
 fn rule(who: &str, app: &str, what: &str, grants: &[String], built_in: bool) -> Result<Vec<String>, String> {
     let who = subject(who)?;
     match app {
-        "*" | crate::kit::WELL_KNOWN => {}
+        "*" | crate::kit::WELL_KNOWN | crate::kit::FAVICON => {}
         _ if app.starts_with("apps:") => {
             if app["apps:".len()..].trim().is_empty() {
                 return Err("apps: needs the group from app.toml, like apps:Marketing".into());
@@ -667,6 +667,7 @@ mod tests {
         assert!(err("p, anyone, Web Inars, kv-read").await.contains("is no app"));
         assert!(err("p, anyone, .well-known, kv-read").await.is_empty(), "a kit's pages at /.well-known/");
         assert!(err("p, anyone, .other, kv-read").await.contains("is no app"));
+        assert!(err("p, anyone, favicon.ico, kv-read").await.is_empty(), "a kit's /favicon.ico");
         assert!(err("p, anyone, apps:, kv-read").await.contains("needs the group"));
         assert!(err("g, bob@acme.com, platform").await.contains("group:<name>"));
         assert!(err("g, anyone, group:x").await.contains("only people"));
