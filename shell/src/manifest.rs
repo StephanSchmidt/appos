@@ -69,6 +69,13 @@ pub struct AppInfo {
 pub struct Capabilities {
     #[serde(default)]
     pub grant: Vec<String>,
+    /// Hosts the app's pages show images, video and audio from, over
+    /// https, like "media.example.com"; the shell lets the browser load
+    /// them (Content-Security-Policy). Pages load from the site alone
+    /// otherwise: such a host learns who views the page, so the app says
+    /// which, and the admin screen shows them.
+    #[serde(default)]
+    pub media: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -95,6 +102,20 @@ pub const KIT_TOML: &str = "kit.toml";
 pub const MAX_GRANTS: usize = 64;
 /// Bytes of a grant's name.
 const MAX_GRANT_NAME: usize = 60;
+
+/// Media hosts one app may name.
+pub const MAX_MEDIA: usize = 8;
+
+/// A media host in app.toml: a host name alone, in lower case. It goes
+/// into the page's Content-Security-Policy, so nothing else may.
+pub fn validate_media_host(host: &str) -> Result<(), String> {
+    let ok = (1..=253).contains(&host.len())
+        && host.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+        && !host.starts_with(['.', '-'])
+        && !host.ends_with(['.', '-'])
+        && !host.contains("..");
+    if ok { Ok(()) } else { Err(format!("[capabilities] media: {host:?}: give the host alone, in lower case, like \"media.example.com\"")) }
+}
 
 /// Features one app may offer.
 pub const MAX_FEATURES: usize = 16;
@@ -396,6 +417,12 @@ impl Manifest {
         if self.capabilities.grant.len() > MAX_GRANTS {
             return Err(format!("[capabilities] grant: at most {MAX_GRANTS} grants"));
         }
+        for host in &self.capabilities.media {
+            validate_media_host(host)?;
+        }
+        if self.capabilities.media.len() > MAX_MEDIA {
+            return Err(format!("[capabilities] media: at most {MAX_MEDIA} hosts"));
+        }
         for f in &self.app.features {
             validate_feature_name(f).map_err(|e| format!("[app] features: {e}"))?;
         }
@@ -577,6 +604,27 @@ mod tests {
             assert!(with(bad).unwrap_err().to_string().contains("[app] features: feature"), "{bad}");
         }
         let many = (0..=MAX_FEATURES).map(|i| format!("'f{i}'")).collect::<Vec<_>>().join(", ");
+        assert!(with(&many).unwrap_err().to_string().contains("at most"));
+    }
+
+    #[test]
+    fn media_hosts_are_host_names_alone() {
+        let with = |media: &str| Manifest::parse(&format!("[app]\nid = 'a'\nname = 'A'\nversion = '1'\n[capabilities]\nmedia = [{media}]"));
+        assert_eq!(with("'media.example.b-cdn.net'").unwrap().capabilities.media, ["media.example.b-cdn.net"]);
+        assert!(app("").capabilities.media.is_empty(), "none unless named");
+        for bad in [
+            "'https://cdn.example.com'",
+            "'cdn.example.com/v.mp4'",
+            "'cdn.example.com:443'",
+            "'*.example.com'",
+            "'Cdn.example.com'",
+            "'cdn.example.com; script-src *'",
+            "''",
+            "'.example.com'",
+        ] {
+            assert!(with(bad).unwrap_err().to_string().contains("[capabilities] media"), "{bad}");
+        }
+        let many = (0..=MAX_MEDIA).map(|i| format!("'m{i}.example.com'")).collect::<Vec<_>>().join(", ");
         assert!(with(&many).unwrap_err().to_string().contains("at most"));
     }
 

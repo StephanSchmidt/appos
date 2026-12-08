@@ -45,6 +45,13 @@ wasm = "target/wasm32-wasip2/release/events.wasm"
 grant = ["kv-read", "kv-write"]
 ```
 
+`media = ["media.example.com"]` under `[capabilities]` names the hosts the
+app's pages may load images, video and audio from, over https; without it
+they load from the site alone. A media host learns who opens the page, so
+the app says which hosts, and the admin screen shows them next to the
+grants. It is a list of hosts and no grant: no kit is involved, only the
+page's Content-Security-Policy.
+
 `features = ["sign-up"]` under `[app]` says what the app offers the site
 by name ([layout.md](layout.md#features-instead-of-feature-flags)).
 

@@ -376,6 +376,11 @@ RULES
   - The shell writes <html> and <head>; the app sets the content and adds
     to <head> with page::add_header.
   - Redirects and hx-* URLs must stay on this site.
+  - Images, video and audio come from this site, unless app.toml names
+    the hosts the app's pages load them from, over https:
+      [capabilities]
+      media = ["media.example.com"]
+    Such a host learns who opens the page; the admin screen lists them.
   - The sandbox has no files, network or environment. Data goes through kv.
   - Using a capability that app.toml doesn't grant makes the shell refuse
     the app.

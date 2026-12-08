@@ -155,6 +155,8 @@ struct DataPart {
 struct RiskPart {
     why: Option<String>,
     rows: Vec<GrantRow>,
+    /// The hosts its pages load media from, joined.
+    media: Option<String>,
     changes: String,
 }
 
@@ -391,7 +393,7 @@ fn routes(a: &App) -> Routes {
 /// gave the grant its level, linked to that change in the log.
 fn risk_part(shell: &Shell, a: &App) -> RiskPart {
     let changes = of_app_kinds(PLATFORM, Pick::One(Kind::RiskChanged));
-    let Some(r) = &a.running else { return RiskPart { why: None, rows: vec![], changes } };
+    let Some(r) = &a.running else { return RiskPart { why: None, rows: vec![], media: None, changes } };
     let level = shell.risk.of_app(&r.manifest);
     let mut grants: Vec<(&str, Option<u8>)> = r.manifest.capabilities.grant.iter().map(|g| (g.as_str(), shell.risk.of(g))).collect();
     // Unrated first, it makes the app's risk unknown; then riskiest first.
@@ -422,7 +424,9 @@ fn risk_part(shell: &Shell, a: &App) -> RiskPart {
             since: since.get(*g).map(|e| Since { href: from_event(e.id, Some(PLATFORM)), full: local(e.at, FULL), clock: clock(e.at) }),
         })
         .collect();
-    RiskPart { why: Some(why), rows, changes }
+    let media = r.manifest.capabilities.media.iter().map(String::as_str).collect::<Vec<_>>();
+    let media = (!media.is_empty()).then(|| and(&media));
+    RiskPart { why: Some(why), rows, media, changes }
 }
 
 /// The live version first and marked, then the others newest first: when

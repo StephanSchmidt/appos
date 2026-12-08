@@ -139,19 +139,35 @@ fn known_host(host: &str, own: &[String]) -> bool {
     host.parse::<std::net::IpAddr>().is_ok() || host == "localhost" || host.ends_with(".localhost") || own.contains(&host)
 }
 
+/// The media hosts of the app whose page this is ([capabilities] media),
+/// for security_headers.
+#[derive(Clone)]
+struct Media(Vec<String>);
+
 async fn security_headers(resp: Response) -> Response {
-    common_headers(resp, CSP)
+    let csp = match resp.extensions().get::<Media>() {
+        Some(Media(hosts)) => HeaderValue::from_str(&media_csp(hosts)).unwrap_or(HeaderValue::from_static(CSP)),
+        None => HeaderValue::from_static(CSP),
+    };
+    common_headers(resp, csp)
+}
+
+/// CSP, with images, video and audio also from `hosts`, over https.
+/// manifest::validate_media_host lets only host names through.
+fn media_csp(hosts: &[String]) -> String {
+    let from: String = hosts.iter().map(|h| format!(" https://{h}")).collect();
+    CSP.replacen("img-src 'self' data:;", &format!("img-src 'self' data:{from}; media-src 'self'{from};"), 1)
 }
 
 /// The headers of every response: `csp`, or ICON_CSP for an icon.
-fn common_headers(mut resp: Response, csp: &'static str) -> Response {
+fn common_headers(mut resp: Response, csp: HeaderValue) -> Response {
     let svg = resp
         .headers()
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|t| t.split(';').next().is_some_and(|mime| mime.trim().eq_ignore_ascii_case("image/svg+xml")));
     let h = resp.headers_mut();
-    h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(if svg { ICON_CSP } else { csp }));
+    h.insert(header::CONTENT_SECURITY_POLICY, if svg { HeaderValue::from_static(ICON_CSP) } else { csp });
     h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     h.insert(header::REFERRER_POLICY, HeaderValue::from_static("same-origin"));
     resp
@@ -561,7 +577,7 @@ const PLATFORM_CSP: &str = "default-src 'none'; script-src 'self'; connect-src '
                             form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 
 async fn platform_headers(resp: Response) -> Response {
-    let mut resp = common_headers(resp, PLATFORM_CSP);
+    let mut resp = common_headers(resp, HeaderValue::from_static(PLATFORM_CSP));
     let h = resp.headers_mut();
     if !h.contains_key(header::CACHE_CONTROL) {
         h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -1173,7 +1189,10 @@ async fn run(shell: &Arc<Shell>, who: &Who, app: &LoadedApp, route: &runtime::Ro
 
     let resp = match result {
         Ok(page) => {
-            let resp = render(shell, who, app_id, &app.manifest.app.name, path, request.htmx, page);
+            let mut resp = render(shell, who, app_id, &app.manifest.app.name, path, request.htmx, page);
+            if !app.manifest.capabilities.media.is_empty() {
+                resp.extensions_mut().insert(Media(app.manifest.capabilities.media.clone()));
+            }
             usage.outcome = Outcome::of_status(resp.status().as_u16());
             resp
         }
@@ -1476,6 +1495,29 @@ mod tests {
 
         shell.state.turn("joining", true, Actor::Cli, None, None).await.unwrap();
         assert!(page_at(&site, "/asker").await.1.contains("AVAILABLE"), "on again");
+    }
+
+    #[tokio::test]
+    async fn an_apps_pages_may_load_media_from_its_hosts_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let shell = crate::testing::shell(dir.path().to_path_buf());
+        let plain = crate::testing::bundle("1", None);
+        let media = crate::bundle::Bundle { manifest: plain.manifest.clone() + "[capabilities]\nmedia = ['cdn.example.com', 'img.example.net']\n", ..plain };
+        crate::deploy::deploy(&shell, &media.pack().unwrap(), Actor::Cli).await.unwrap();
+        let site = router(shell.clone());
+        let csp = |site: Router| async move {
+            let response = site.oneshot(Request::builder().uri("/test").header(header::HOST, "localhost").body(Body::empty()).unwrap()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            response.headers()[header::CONTENT_SECURITY_POLICY].to_str().unwrap().to_string()
+        };
+        let with = csp(site.clone()).await;
+        let directive = |csp: &str, name: &str| csp.split(';').map(str::trim).find(|d| d.starts_with(name)).map(str::to_string);
+        assert_eq!(directive(&with, "media-src").as_deref(), Some("media-src 'self' https://cdn.example.com https://img.example.net"));
+        assert_eq!(directive(&with, "img-src").as_deref(), Some("img-src 'self' data: https://cdn.example.com https://img.example.net"));
+        assert_eq!(directive(&with, "script-src").as_deref(), Some("script-src 'self'"), "scripts stay the site's");
+
+        crate::deploy::deploy(&shell, &crate::testing::bundle("2", None).pack().unwrap(), Actor::Cli).await.unwrap();
+        assert_eq!(csp(site).await, CSP, "without media, the site's alone");
     }
 
     #[tokio::test]

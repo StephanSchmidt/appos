@@ -55,6 +55,7 @@
 {%- for g in risk.rows %}<tr{% if g.sets %} class="sets"{% endif %}><td><code>{{ g.grant }}</code></td><td>{{ g.chip|safe }}</td><td>{{ g.allows }}</td><td>{% match g.since %}{% when Some(s) %}<a class="when" href="{{ s.href }}" title="{{ s.full }} in the log">{{ s.clock }}</a>{% when None %}<span class="none">—</span>{% endmatch %}</td></tr>{% endfor -%}
 </tbody></table></div>
 {%- endif -%}
+{%- if let Some(hosts) = risk.media %}<p>Its pages load images, video and audio from {{ hosts }}, which see who opens them.</p>{% endif -%}
 {%- endmatch -%}
 <p class="partfoot">Levels come from the platform's risk file; an app can't change them. <a href="{{ log }}">Its log</a> · <a href="{{ risk.changes }}">Risk changes</a></p></div>
 
