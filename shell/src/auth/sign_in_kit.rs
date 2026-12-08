@@ -22,13 +22,15 @@
 //! ```
 //!
 //! The kit is a sandbox like an app: it may call `config.get`,
-//! `http.fetch` and `people.registered`, and nothing else. No files, no
-//! environment, no kv; fetch only to its [http] hosts, as any kit
+//! `http.fetch`, `people.registered` and `attempts`, and nothing else. No
+//! files, no environment, no kv; fetch only to its [http] hosts, as any kit
 //! (fetch.rs); of the site's people only whether an address registered,
-//! as the platform says (auth::People). Each step runs in a fresh instance with an app's fuel and
-//! memory, for at most 10 seconds. What it prints is its log: the shell's
-//! stderr gets it at every step, each line after "sign-in: ". A kit that
-//! fails shows "sign-in unavailable"; the site goes on.
+//! as the platform says (auth::People); counts from one step to the next
+//! only in the shell's memory (attempts.rs). Each step runs in a fresh
+//! instance with an app's fuel and memory, for at most 10 seconds. What it
+//! prints is its log: the shell's stderr gets it at every step, each line
+//! after "sign-in: ". A kit that fails shows "sign-in unavailable"; the
+//! site goes on.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -45,6 +47,7 @@ use wasmtime::{Store, StoreLimits, StoreLimitsBuilder};
 use wasmtime_wasi::p2::pipe::MemoryOutputPipe;
 use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 
+use super::attempts::Attempts;
 use super::oidc::secure;
 use super::routes::{Pending, Step};
 use super::{Identity, People, need, take_str};
@@ -63,7 +66,7 @@ wasmtime::component::bindgen!({
     exports: { default: async },
 });
 
-use appos::auth::{config, http, people, types};
+use appos::auth::{attempts, config, http, people, types};
 pub use types::Request;
 
 /// One step of a sign-in, all fetches included.
@@ -76,7 +79,7 @@ const MAX_PAGE: usize = 256 * 1024;
 const MAX_OUTPUT: usize = 16 * 1024;
 const PACKAGE: &str = "appos:auth/";
 /// The interfaces of the sign-in world.
-const OWN: &[&str] = &["types", "config", "http", "people"];
+const OWN: &[&str] = &["types", "config", "http", "people", "attempts"];
 
 pub struct SignInKit {
     /// The kit's id, for messages.
@@ -86,6 +89,8 @@ pub struct SignInKit {
     config: Arc<BTreeMap<String, String>>,
     /// Who registered, as the platform says; none: everyone.
     pub(super) people: Option<Arc<dyn People>>,
+    /// What it counts, for as long as the shell runs.
+    attempts: Arc<Attempts>,
 }
 
 impl SignInKit {
@@ -96,7 +101,8 @@ impl SignInKit {
         let kit = need(take_str(table, "kit")?, "kit", "kit = \"sign-in\", the kit's directory")?;
         let found = crate::wasm_kit::sign_in(&dir.join(&kit), env).with_context(|| format!("kit = {kit:?}"))?;
         let pre = compile(&found.wasm).with_context(|| format!("kit {}", found.id))?;
-        Ok(SignInKit { file: found.id, pre, hosts: Arc::new(found.hosts), config: Arc::new(found.config), people: None })
+        let attempts = Arc::new(Attempts::new(&found.id));
+        Ok(SignInKit { file: found.id, pre, hosts: Arc::new(found.hosts), config: Arc::new(found.config), people: None, attempts })
     }
 
     pub async fn start(&self, req: Request) -> Step {
@@ -118,6 +124,7 @@ impl SignInKit {
             hosts: self.hosts.clone(),
             config: self.config.clone(),
             people: self.people.clone(),
+            attempts: self.attempts.clone(),
             deadline,
             fetches: 0,
         };
@@ -215,6 +222,7 @@ fn compile(bytes: &[u8]) -> anyhow::Result<SignInPre<Ctx>> {
     config::add_to_linker::<Ctx, HasSelf<Ctx>>(&mut linker, |c| c)?;
     http::add_to_linker::<Ctx, HasSelf<Ctx>>(&mut linker, |c| c)?;
     people::add_to_linker::<Ctx, HasSelf<Ctx>>(&mut linker, |c| c)?;
+    attempts::add_to_linker::<Ctx, HasSelf<Ctx>>(&mut linker, |c| c)?;
     let pre = linker.instantiate_pre(&component)?;
     SignInPre::new(pre).map_err(anyhow::Error::from).context("does not export appos:auth/provider (start and finish)")
 }
@@ -226,6 +234,7 @@ struct Ctx {
     hosts: Arc<Vec<String>>,
     config: Arc<BTreeMap<String, String>>,
     people: Option<Arc<dyn People>>,
+    attempts: Arc<Attempts>,
     deadline: Instant,
     fetches: u32,
 }
@@ -266,6 +275,16 @@ impl people::Host for Ctx {
         let Some(people) = &self.people else { return Ok(true) };
         let email = email.trim().to_lowercase();
         people.registered(&email).await.map_err(|e| wasmtime::format_err!("people.registered: {e:#}"))
+    }
+}
+
+impl attempts::Host for Ctx {
+    fn count(&mut self, key: String) -> wasmtime::Result<u32> {
+        Ok(self.attempts.count(&key, std::time::Instant::now()))
+    }
+
+    fn bump(&mut self, key: String, secs: u32) -> wasmtime::Result<u32> {
+        Ok(self.attempts.bump(&key, secs, std::time::Instant::now()))
     }
 }
 
@@ -374,6 +393,7 @@ mod tests {
             hosts: Arc::new(vec![]),
             config: Arc::new(BTreeMap::new()),
             people,
+            attempts: Arc::new(Attempts::new("acme-sign-in")),
             deadline: Instant::now() + TIME,
             fetches: 0,
         }
@@ -401,6 +421,19 @@ mod tests {
         .unwrap()
         .with_people(Some(Arc::new(Known("ann@acme.com"))));
         assert!(matches!(auth.provider, crate::auth::Provider::Kit(k) if k.people.is_some()), "the platform's people reach the kit");
+    }
+
+    #[test]
+    fn the_kit_counts_from_one_step_to_the_next_and_only_its_own() {
+        use attempts::Host as _;
+        let dir = kit_dir("");
+        let parse = || SignInKit::parse(&mut toml::from_str("kit = \".\"").unwrap(), dir.path(), &|_| None).unwrap();
+        let (kit, other) = (parse(), parse());
+        let step = |kit: &SignInKit| Ctx { attempts: kit.attempts.clone(), ..ctx(None) };
+        assert_eq!(step(&kit).bump("mails:ann@acme.com".into(), 3600).unwrap(), 1);
+        assert_eq!(step(&kit).bump("mails:ann@acme.com".into(), 3600).unwrap(), 2);
+        assert_eq!(step(&kit).count("mails:ann@acme.com".into()).unwrap(), 2);
+        assert_eq!(step(&other).count("mails:ann@acme.com".into()).unwrap(), 0, "another kit's");
     }
 
     #[test]

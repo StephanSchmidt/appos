@@ -18,7 +18,8 @@
 // The shell owns the session: a kit runs only while someone signs in,
 // in a fresh sandbox per step, with no files, no environment, no storage
 // and no network but `http.fetch` to its hosts. What it may know of the
-// site's people is one answer of the platform: `people.registered`.
+// site's people is one answer of the platform: `people.registered`. What
+// it must count from one step to the next, the shell counts: `attempts`.
 //
 //   GET  /_auth/sign-in    start: show a page, or redirect to the identity
 //                          provider with `state`, `nonce`, `challenge`
@@ -114,6 +115,23 @@ interface people {
     registered: func(email: string) -> bool;
 }
 
+/// Counts the shell keeps for the kit, which keeps nothing itself: so it
+/// can limit what is tried from one step to the next, like wrong codes in
+/// one sign-in or mails to one address. The keys are the kit's own; no
+/// other kit sees them. The shell keeps them in memory: a restart forgets
+/// them.
+interface attempts {
+    /// How often `key` was bumped while it lives; 0 if never, or expired.
+    count: func(key: string) -> u32;
+    /// Counts `key` once more and answers how often it was, this time
+    /// included. The first bump gives the key `secs` to live, at most a
+    /// day; later bumps don't extend it. Bump, then compare with the
+    /// limit: two steps at the same time each get their own count. The
+    /// shell keeps only so many keys: when they are all alive, a new key
+    /// is not kept and the answer is 4294967295, more than any limit.
+    bump: func(key: string, secs: u32) -> u32;
+}
+
 interface provider {
     use types.{request, step};
 
@@ -127,6 +145,7 @@ world sign-in {
     import config;
     import http;
     import people;
+    import attempts;
 
     export provider;
 }

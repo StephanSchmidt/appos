@@ -11,6 +11,7 @@
 //! only if the app holds the grant and the policy lets this user make it.
 //! Apps never see the user.
 
+mod attempts;
 mod dev;
 mod oidc;
 mod proxy;

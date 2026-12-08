@@ -141,11 +141,22 @@ any kit's fetch. And it may ask `people.registered(email)`, which the
 platform answers (`Platform::people`; without, every address counts): a
 sign-in that mails a code mails nobody the site doesn't know, and still
 knows nothing of how people register. One yes or no, so the kit learns no
-more of the site's people than it needs. Each step runs in a
-fresh instance with an app's fuel and memory, for at most 10 s. What it
-prints (stdout and stderr) is its log: the shell's stderr gets it at every
-step, each line after `sign-in: `. A kit
-that doesn't load stops the shell at startup; one that fails while someone
+more of the site's people than it needs.
+
+What a kit must count from one step to the next, like wrong codes or
+mails to one address, the shell counts for it (`attempts.bump` and
+`attempts.count`), each kit its own keys: a kit keeps nothing, and a code
+nobody counts can be guessed for as long as one likes. The counts live in
+the shell's memory, each for at most a day, and a restart forgets them:
+the limits they hold are for minutes and hours. The shell keeps at most
+100 000 keys a kit. When all are alive, a new key counts as too many, so a
+flood of new keys turns sign-ins away for a while instead of wiping the
+counts the limits rest on.
+
+Each step runs in a fresh instance with an app's fuel and memory, for at
+most 10 s. What it prints (stdout and stderr) is its log: the shell's
+stderr gets it at every step, each line after `sign-in: `. A kit that
+doesn't load stops the shell at startup; one that fails while someone
 signs in shows "Sign-in isn't working right now", and the site goes on.
 
 [examples/auth-github](../examples/auth-github) signs in the members of one
