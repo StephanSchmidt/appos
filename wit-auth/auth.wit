@@ -132,6 +132,17 @@ interface attempts {
     bump: func(key: string, secs: u32) -> u32;
 }
 
+/// The language of the page the sign-in started from, by its address: one
+/// of the site's languages (shell --languages). A kit answers in it when it
+/// can, in its own otherwise.
+interface language {
+    /// Like "en".
+    current: func() -> string;
+    /// Where the site's paths start in it: "" or like "/en". A form that
+    /// posts to prefix + "/_auth/sign-in" keeps the next step in it.
+    prefix: func() -> string;
+}
+
 interface provider {
     use types.{request, step};
 
@@ -146,6 +157,7 @@ world sign-in {
     import http;
     import people;
     import attempts;
+    import language;
 
     export provider;
 }

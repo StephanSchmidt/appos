@@ -153,6 +153,12 @@ the limits they hold are for minutes and hours. The shell keeps at most
 flood of new keys turns sign-ins away for a while instead of wiping the
 counts the limits rest on.
 
+A kit learns the language of the page the sign-in started from
+(`language.current`, `language.prefix`), as an app does: so its page and
+the mail it sends can be in it, and its form posts under the same prefix.
+It is an import of its own and no field of the request, so kits built
+before it still load.
+
 Each step runs in a fresh instance with an app's fuel and memory, for at
 most 10 s. What it prints (stdout and stderr) is its log: the shell's
 stderr gets it at every step, each line after `sign-in: `. A kit that

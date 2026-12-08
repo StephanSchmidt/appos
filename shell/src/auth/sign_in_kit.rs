@@ -52,6 +52,7 @@ use super::oidc::secure;
 use super::routes::{Pending, Step};
 use super::{Identity, People, need, take_str};
 use crate::fetch;
+use crate::language::Language;
 use crate::runtime::{ALLOWED_WASI, FUEL, MEMORY, imports, is_local};
 use crate::terminal_errorln as eprintln;
 
@@ -66,7 +67,7 @@ wasmtime::component::bindgen!({
     exports: { default: async },
 });
 
-use appos::auth::{attempts, config, http, people, types};
+use appos::auth::{attempts, config, http, language, people, types};
 pub use types::Request;
 
 /// One step of a sign-in, all fetches included.
@@ -79,7 +80,7 @@ const MAX_PAGE: usize = 256 * 1024;
 const MAX_OUTPUT: usize = 16 * 1024;
 const PACKAGE: &str = "appos:auth/";
 /// The interfaces of the sign-in world.
-const OWN: &[&str] = &["types", "config", "http", "people", "attempts"];
+const OWN: &[&str] = &["types", "config", "http", "people", "attempts", "language"];
 
 pub struct SignInKit {
     /// The kit's id, for messages.
@@ -105,15 +106,15 @@ impl SignInKit {
         Ok(SignInKit { file: found.id, pre, hosts: Arc::new(found.hosts), config: Arc::new(found.config), people: None, attempts })
     }
 
-    pub async fn start(&self, req: Request) -> Step {
-        self.run(req, true).await
+    pub async fn start(&self, req: Request, lang: &Language) -> Step {
+        self.run(req, lang, true).await
     }
 
-    pub async fn finish(&self, req: Request) -> Step {
-        self.run(req, false).await
+    pub async fn finish(&self, req: Request, lang: &Language) -> Step {
+        self.run(req, lang, false).await
     }
 
-    async fn run(&self, req: Request, start: bool) -> Step {
+    async fn run(&self, req: Request, lang: &Language, start: bool) -> Step {
         let deadline = Instant::now() + TIME;
         // What it prints is its log, such as a panic's message.
         let output = MemoryOutputPipe::new(MAX_OUTPUT);
@@ -125,6 +126,8 @@ impl SignInKit {
             config: self.config.clone(),
             people: self.people.clone(),
             attempts: self.attempts.clone(),
+            lang: lang.tag.clone(),
+            prefix: lang.prefix.clone(),
             deadline,
             fetches: 0,
         };
@@ -223,6 +226,7 @@ fn compile(bytes: &[u8]) -> anyhow::Result<SignInPre<Ctx>> {
     http::add_to_linker::<Ctx, HasSelf<Ctx>>(&mut linker, |c| c)?;
     people::add_to_linker::<Ctx, HasSelf<Ctx>>(&mut linker, |c| c)?;
     attempts::add_to_linker::<Ctx, HasSelf<Ctx>>(&mut linker, |c| c)?;
+    language::add_to_linker::<Ctx, HasSelf<Ctx>>(&mut linker, |c| c)?;
     let pre = linker.instantiate_pre(&component)?;
     SignInPre::new(pre).map_err(anyhow::Error::from).context("does not export appos:auth/provider (start and finish)")
 }
@@ -235,6 +239,9 @@ struct Ctx {
     config: Arc<BTreeMap<String, String>>,
     people: Option<Arc<dyn People>>,
     attempts: Arc<Attempts>,
+    /// The page's language and its prefix, for `language`.
+    lang: String,
+    prefix: String,
     deadline: Instant,
     fetches: u32,
 }
@@ -246,6 +253,16 @@ impl WasiView for Ctx {
 }
 
 impl types::Host for Ctx {}
+
+impl language::Host for Ctx {
+    fn current(&mut self) -> wasmtime::Result<String> {
+        Ok(self.lang.clone())
+    }
+
+    fn prefix(&mut self) -> wasmtime::Result<String> {
+        Ok(self.prefix.clone())
+    }
+}
 
 impl config::Host for Ctx {
     fn get(&mut self, key: String) -> wasmtime::Result<Option<String>> {
@@ -349,6 +366,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_kit_answers_in_the_language_the_sign_in_started_in() {
+        let dir = kit_dir("");
+        let auth = crate::auth::Auth::parse_with(
+            &format!("provider = \"kit\"\nkit = \"{}\"\n", dir.path().display()),
+            "http://localhost",
+            [7; 32],
+            "127.0.0.1:8080",
+            &|_| None,
+        )
+        .unwrap();
+        let parts = crate::testing::parts(Default::default(), Default::default());
+        let shell = Shell::new(crate::shell::Parts { auth: Some(auth), languages: vec!["en".into(), "de".into()], ..parts }).unwrap();
+        let app = crate::web::router(shell);
+        let (status, _, body) = send(&app, get("/_auth/sign-in?to=/elsewhere", "")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("plugin page in en at <"), "the site's first, no prefix: {body}");
+        let (_, _, body) = send(&app, get("/de/_auth/sign-in?to=/de/elsewhere", "")).await;
+        assert!(body.contains("plugin page in de at /de<"), "{body}");
+    }
+
+    #[tokio::test]
     async fn a_sign_in_kit_reaches_only_its_hosts_and_follows_no_redirect() {
         let service = service().await;
         for (hosts, url, said) in [
@@ -394,6 +432,8 @@ mod tests {
             config: Arc::new(BTreeMap::new()),
             people,
             attempts: Arc::new(Attempts::new("acme-sign-in")),
+            lang: "en".into(),
+            prefix: String::new(),
             deadline: Instant::now() + TIME,
             fetches: 0,
         }

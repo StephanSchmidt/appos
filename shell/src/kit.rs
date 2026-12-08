@@ -229,6 +229,13 @@ pub struct Page {
     pub path: String,
     /// Where the app is, like "https://apps.acme.com/events".
     pub url: String,
+    /// The page's language, like "de": what the kit says for the page,
+    /// like a mail it sends, can be in it.
+    pub lang: String,
+    /// Where the site's paths start in the language the address asked
+    /// for: "" or like "/en". The kit's links and redirects to the site's
+    /// pages get it.
+    pub prefix: String,
 }
 
 /// What a command carries besides its arguments: `Context` as it was at
@@ -1554,11 +1561,12 @@ mod tests {
         added: Arc<Mutex<Vec<Asked>>>,
     }
 
-    /// The app, the user's email, the page's path and the argument.
+    /// The app, the user's email, the page's path and language, and the
+    /// argument.
     type Asked = (String, Option<String>, Option<String>, String);
 
     fn asked(cx: &Context, source: String) -> Asked {
-        (cx.app().into(), cx.user().map(|u| u.email.clone()), cx.page().map(|p| format!("{} {}", p.method, p.path)), source)
+        (cx.app().into(), cx.user().map(|u| u.email.clone()), cx.page().map(|p| format!("{} {} {} {:?}", p.method, p.path, p.lang, p.prefix)), source)
     }
 
     fn ann() -> User {
@@ -1645,7 +1653,7 @@ mod tests {
         let app = load(&kits(&crm), "'leads-read'").await.unwrap();
         let page = get(&app, Access::ALL).await.unwrap_or_else(|f| panic!("{:#}", f.error));
         assert_eq!(page.html, [("page".to_string(), "seven".to_string())]);
-        assert_eq!(*crm.asked.lock(), [("test".to_string(), None, Some("GET /".to_string()), "web".to_string())]);
+        assert_eq!(*crm.asked.lock(), [("test".to_string(), None, Some("GET / en \"\"".to_string()), "web".to_string())]);
     }
 
     #[tokio::test]

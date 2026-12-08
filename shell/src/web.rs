@@ -1333,7 +1333,13 @@ async fn kit_page(
     let cx = Context::new(About {
         app: name.clone(),
         user: crate::access::user(shell, who),
-        page: Some(crate::kit::Page { method: req.method.to_string(), path: below.to_string(), url: format!("{}/{name}", shell.origin) }),
+        page: Some(crate::kit::Page {
+            method: req.method.to_string(),
+            path: below.to_string(),
+            url: format!("{}/{name}", shell.origin),
+            lang: lang.tag.clone(),
+            prefix: lang.prefix.clone(),
+        }),
         deadline: Instant::now() + KIT_PAGE_TIME,
         may,
         live: shell.live(),

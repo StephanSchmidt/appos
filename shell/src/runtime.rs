@@ -664,7 +664,13 @@ pub async fn call(
     let cx = Context::new(About {
         app: app.manifest.app.id.clone(),
         user,
-        page: Some(kit::Page { method: req.method.clone(), path: req.path.clone(), url: format!("{}{}", req.origin, req.base) }),
+        page: Some(kit::Page {
+            method: req.method.clone(),
+            path: req.path.clone(),
+            url: format!("{}{}", req.origin, req.base),
+            lang: language.tag.clone(),
+            prefix: language.prefix.clone(),
+        }),
         deadline: deadline.into_std(),
         may: held.iter().enumerate().filter(|(bit, _)| access.allows(*bit as u32)).map(|(_, g)| g.clone()).collect(),
         live,

@@ -1,4 +1,5 @@
-;; A sign-in plugin for the tests (plugin.rs). `start` shows "plugin page".
+;; A sign-in plugin for the tests (plugin.rs). `start` shows "plugin page
+;; in <language.current> at <language.prefix>".
 ;; `finish` fetches config "url" and signs in as the email the answer's
 ;; body is, or refuses with fetch's error. Without a "url" it traps.
 (component
@@ -12,7 +13,12 @@
     (type $resp (record (field "status" u16) (field "headers" $pairs) (field "body" string)))
     (export "response" (type $response (eq $resp)))
     (export "fetch" (func (param "req" $request) (result (result $response (error string)))))))
+  (import "appos:auth/language@0.1.0" (instance $language
+    (export "current" (func (result string)))
+    (export "prefix" (func (result string)))))
   (alias export $config "get" (func $get))
+  (alias export $language "current" (func $current))
+  (alias export $language "prefix" (func $prefix))
   (alias export $http "fetch" (func $fetch))
   (core module $storage
     (memory (export "memory") 2)
@@ -29,20 +35,41 @@
   (alias core export $storage "realloc" (core func $realloc))
   (core func $get (canon lower (func $get) (memory $memory) (realloc $realloc)))
   (core func $fetch (canon lower (func $fetch) (memory $memory) (realloc $realloc)))
+  (core func $current (canon lower (func $current) (memory $memory) (realloc $realloc)))
+  (core func $prefix (canon lower (func $prefix) (memory $memory) (realloc $realloc)))
   (core module $plugin
     (import "storage" "memory" (memory 2))
     (import "host" "get" (func $get (param i32 i32 i32)))
     (import "host" "fetch" (func $fetch (param i32 i32 i32 i32 i32 i32 i32 i32 i32)))
-    ;; "url" 0, "GET" 3, "plugin page" 16
+    (import "host" "current" (func $current (param i32)))
+    (import "host" "prefix" (func $prefix (param i32)))
+    ;; "url" 0, "GET" 3, "plugin page in " 16, " at " 40
     (data (i32.const 0) "urlGET")
-    (data (i32.const 16) "plugin page")
+    (data (i32.const 16) "plugin page in ")
+    (data (i32.const 40) " at ")
+    ;; Appends the string at (pointer, length) at `$at` to the page at 400,
+    ;; and answers where the page ends.
+    (func $append (param $at i32) (param $end i32) (result i32)
+      local.get $end local.get $at i32.load local.get $at i32.load offset=4 memory.copy
+      local.get $end local.get $at i32.load offset=4 i32.add)
     ;; A step: the case at +0, then its string (pointer, length) or the
     ;; identity (id, email, name, groups as pointer, length each) from +4.
     ;; start's step 128, config.get's answer 160, fetch's 176, finish's 208.
+    ;; The language's answers at 144 and 152, the pieces' at 48 and 56.
     (func (export "start") (param i32) (result i32)
+      (local $end i32)
+      i32.const 144 call $current
+      i32.const 152 call $prefix
+      i32.const 48 i32.const 16 i32.store i32.const 52 i32.const 15 i32.store
+      i32.const 56 i32.const 40 i32.store i32.const 60 i32.const 4 i32.store
+      i32.const 48 i32.const 400 call $append
+      local.set $end
+      i32.const 144 local.get $end call $append local.set $end
+      i32.const 56 local.get $end call $append local.set $end
+      i32.const 152 local.get $end call $append local.set $end
       i32.const 128 i32.const 0 i32.store8
-      i32.const 132 i32.const 16 i32.store
-      i32.const 136 i32.const 11 i32.store
+      i32.const 132 i32.const 400 i32.store
+      i32.const 136 local.get $end i32.const 400 i32.sub i32.store
       i32.const 128)
     (func (export "finish") (param i32) (result i32)
       i32.const 0 i32.const 3 i32.const 160 call $get
@@ -75,7 +102,8 @@
       i32.const 208))
   (core instance $plugin (instantiate $plugin
     (with "storage" (instance $storage))
-    (with "host" (instance (export "get" (func $get)) (export "fetch" (func $fetch))))))
+    (with "host" (instance (export "get" (func $get)) (export "fetch" (func $fetch))
+      (export "current" (func $current)) (export "prefix" (func $prefix))))))
   (type $identity (record
     (field "id" string) (field "email" string) (field "name" string) (field "groups" (list string))))
   (type $request (record
