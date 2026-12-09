@@ -8,7 +8,7 @@ use crate::terminal_println as println;
 const USAGE: &str = "\
 PROGRAM [--addr 127.0.0.1:8080] [--platform-addr IP:PORT] [--name NAME] [--git URL]
         [--origin URL] [--data DIR] [--risk FILE] [--auth FILE --policy FILE | --no-auth]
-        [--kit DIR]... [--review COMMAND] [--languages de,en] [APP...]
+        [--kit DIR]... [--review COMMAND] [--languages de,en] [--language-origin TAG=URL]... [APP...]
 PROGRAM --contract    the WIT apps build against, as JSON (appos sync --shell)
 PROGRAM --fakes DIR   writes the kits' fakes into DIR, for appos dev (appos sync --shell)
 PROGRAM --dev APP...  what appos dev --shell runs: the apps, open, reloading on each line on stdin
@@ -16,6 +16,9 @@ PROGRAM --dev APP...  what appos dev --shell runs: the apps, open, reloading on 
 --kit DIR: a kit in Wasm, its kit.toml in DIR; once per kit
 --languages TAGS: the site's languages, its own first (default en); a page
   in another is under /TAG/, like /en/...
+--language-origin TAG=URL: a further language at an origin of its own,
+  like en=https://acme.com: its pages are there without /TAG/, and /TAG/
+  on --origin leads there; once per language
 --review COMMAND: each app deploy waits until COMMAND passes (exit 0), run
   in a folder with appfuzz.toml, plan.json and the app's .wasm, e.g.
   --review 'appfuzz review --plan plan.json'
@@ -59,6 +62,7 @@ pub(crate) fn parse(mut args: impl Iterator<Item = String>) -> anyhow::Result<Ru
         no_auth: false,
         dev_sign_in: false,
         languages: vec!["en".into()],
+        language_origins: vec![],
     };
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -80,6 +84,11 @@ pub(crate) fn parse(mut args: impl Iterator<Item = String>) -> anyhow::Result<Ru
                 let tags: Vec<String> = value(&mut args, &arg)?.split(',').map(|t| t.trim().to_string()).collect();
                 crate::language::validate_list(&tags).map_err(|e| anyhow::anyhow!("--languages: {e}"))?;
                 opts.languages = tags;
+            }
+            "--language-origin" => {
+                let v = value(&mut args, &arg)?;
+                let (tag, origin) = v.split_once('=').ok_or_else(|| anyhow::anyhow!("--language-origin {v:?}: TAG=URL, like en=https://acme.com"))?;
+                opts.language_origins.push((tag.trim().to_string(), origin.trim().to_string()));
             }
             "--risk" => {
                 let path = value(&mut args, &arg)?;
@@ -148,7 +157,20 @@ mod tests {
 
     #[test]
     fn missing_values_never_fall_back_to_other_listener_settings() {
-        for flag in ["--addr", "--origin", "--platform-addr", "--git", "--name", "--data", "--risk", "--auth", "--policy", "--review", "--languages"] {
+        for flag in [
+            "--addr",
+            "--origin",
+            "--platform-addr",
+            "--git",
+            "--name",
+            "--data",
+            "--risk",
+            "--auth",
+            "--policy",
+            "--review",
+            "--languages",
+            "--language-origin",
+        ] {
             assert!(serve(["--addr", "0.0.0.0:8080", flag].into_iter().map(String::from)).is_err(), "accepted missing {flag} value");
         }
     }

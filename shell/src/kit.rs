@@ -229,6 +229,11 @@ pub struct Page {
     pub path: String,
     /// Where the app is, like "https://apps.acme.com/events".
     pub url: String,
+    /// Where the page was asked, like "https://apps.acme.com": the site's
+    /// origin, or its language's own (`--language-origin`). The kit's
+    /// links to the site's pages, as in a mail, start with it and the
+    /// prefix.
+    pub origin: String,
     /// The page's language, like "de": what the kit says for the page,
     /// like a mail it sends, can be in it.
     pub lang: String,

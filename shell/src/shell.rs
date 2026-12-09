@@ -50,6 +50,9 @@ pub struct Shell {
     pub reviews: tokio::sync::Semaphore,
     /// The site's languages, its own first (language.rs).
     pub languages: Vec<String>,
+    /// Further languages at origins of their own, like ("en",
+    /// "https://acme.com").
+    pub language_origins: Vec<(String, String)>,
 }
 
 /// What a shell is made of.
@@ -69,6 +72,7 @@ pub struct Parts {
     pub auth: Option<Auth>,
     pub policy: Option<Arc<Policies>>,
     pub languages: Vec<String>,
+    pub language_origins: Vec<(String, String)>,
 }
 
 impl Shell {
@@ -106,6 +110,7 @@ impl Shell {
             review: p.review,
             reviews: tokio::sync::Semaphore::new(1),
             languages: p.languages,
+            language_origins: p.language_origins,
         }))
     }
 

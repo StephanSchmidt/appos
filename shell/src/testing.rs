@@ -39,6 +39,7 @@ pub fn parts(data: PathBuf, risk: Risk) -> Parts {
         auth: None,
         policy: None,
         languages: vec!["en".into()],
+        language_origins: vec![],
     }
 }
 

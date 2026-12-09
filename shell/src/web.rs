@@ -69,6 +69,9 @@ pub fn router(shell: Arc<Shell>) -> Router {
 
 /// The site's routes, below the language's prefix.
 fn site(shell: Arc<Shell>) -> Router {
+    // The site's origin and its languages' own.
+    let origins: Vec<&str> = std::iter::once(shell.origin.as_str()).chain(shell.language_origins.iter().map(|(_, o)| o.as_str())).collect();
+    let www: Arc<[String]> = origins.iter().map(|o| o.trim_end_matches('/').to_string()).collect();
     Router::new()
         .route("/", get(home))
         .route("/assets/htmx.min.js", get(|| async { ([(header::CONTENT_TYPE, "text/javascript")], HTMX) }))
@@ -80,25 +83,28 @@ fn site(shell: Arc<Shell>) -> Router {
         .layer(axum::middleware::from_fn_with_state(shell.clone(), crate::layout::apply))
         .layer(axum::middleware::from_fn_with_state(shell.clone(), crate::auth::identify))
         .layer(axum::middleware::from_fn(same_origin_writes))
-        .layer(axum::middleware::from_fn_with_state(own_hosts(&[&shell.origin]), own_host))
-        .layer(axum::middleware::from_fn_with_state(Arc::<str>::from(shell.origin.as_str()), www_to_origin))
+        .layer(axum::middleware::from_fn_with_state(own_hosts(&origins), own_host))
+        .layer(axum::middleware::from_fn_with_state(www, www_to_origin))
         .layer(axum::middleware::map_response(security_headers))
         .layer(axum::middleware::map_response_with_state(shell.origin.starts_with("https://"), hsts))
         .with_state(shell)
 }
 
-/// www.<the origin's host> is the site under the name people also type: a
-/// 308 to the origin, path and query kept, before the host check, which
-/// would answer it 421.
-async fn www_to_origin(State(origin): State<Arc<str>>, req: Request, next: axum::middleware::Next) -> Response {
-    let www = |host: &str| -> Option<bool> {
-        let own = plain_host(origin.parse::<axum::http::Uri>().ok()?.host()?);
+/// www.<an origin's host> is the site under the name people also type: a
+/// 308 to that origin, the language's prefix, path and query kept, before
+/// the host check, which would answer it 421. `origins` are the site's and
+/// its languages' own.
+async fn www_to_origin(State(origins): State<Arc<[String]>>, req: Request, next: axum::middleware::Next) -> Response {
+    let www = |host: &str| -> Option<&String> {
         let host = plain_host(host.parse::<axum::http::uri::Authority>().ok()?.host());
-        Some(host.strip_prefix("www.") == Some(own.as_str()))
+        let bare = host.strip_prefix("www.")?;
+        origins.iter().find(|o| crate::language::origin_host(o).as_deref() == Some(bare))
     };
-    if req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).and_then(www) == Some(true) {
+    if let Some(origin) = req.headers().get(header::HOST).and_then(|h| h.to_str().ok()).and_then(www) {
         let path = req.uri().path_and_query().map_or("/", |p| p.as_str());
-        if let Ok(to) = HeaderValue::from_str(&format!("{}{path}", origin.trim_end_matches('/'))) {
+        // The prefix came off before (language::strip).
+        let path = req.extensions().get::<Asked>().map_or_else(|| path.to_string(), |asked| asked.site_path(path));
+        if let Ok(to) = HeaderValue::from_str(&format!("{origin}{path}")) {
             return (StatusCode::PERMANENT_REDIRECT, [(header::LOCATION, to)]).into_response();
         }
     }
@@ -138,7 +144,7 @@ fn own_hosts(origins: &[&str]) -> Arc<[String]> {
     origins.iter().filter_map(|o| o.parse::<axum::http::Uri>().ok()?.host().map(plain_host)).collect()
 }
 
-fn plain_host(host: &str) -> String {
+pub(crate) fn plain_host(host: &str) -> String {
     host.trim_start_matches('[').trim_end_matches(']').trim_end_matches('.').to_ascii_lowercase()
 }
 
@@ -271,7 +277,7 @@ pub(crate) fn document(shell: &Shell, lang: &Language, current: &str, title: &st
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="htmx-config" content='{{"includeIndicatorStyles":false,"responseHandling":[{{"code":"204","swap":false}},{{"code":"[23]..","swap":true}},{{"code":"409","swap":true}},{{"code":"422","swap":true}},{{"code":"[45]..","swap":false,"error":true}}]}}'>
-{title}{icon}{alternates}<link rel="stylesheet" href="/assets/app.css">
+{title}{icon}{addresses}<link rel="stylesheet" href="/assets/app.css">
 <script src="/assets/htmx.min.js" defer></script>
 {head}
 </head>
@@ -281,18 +287,26 @@ pub(crate) fn document(shell: &Shell, lang: &Language, current: &str, title: &st
 </html>"#,
         tag = escape(&lang.tag),
         title = if head.iter().any(|h| h.contains("<title")) { String::new() } else { format!("<title>{}</title>\n", escape(title)) },
-        alternates = alternates(shell, lang),
+        addresses = addresses(shell, lang, head),
         head = head.join("\n"),
     )
 }
 
-/// The page in each of its languages, for search engines: none for a page
-/// in one.
-fn alternates(shell: &Shell, lang: &Language) -> String {
-    lang.translations()
+/// The page's addresses for search engines, whole URLs: its one address
+/// (unless `head`, the app's, names it), and the page in each of its
+/// languages, none for a page in one.
+fn addresses(shell: &Shell, lang: &Language, head: &[String]) -> String {
+    let whole = |href: &str| if href.starts_with('/') { format!("{}{href}", shell.origin.trim_end_matches('/')) } else { href.to_string() };
+    let canonical = match lang.canonical() {
+        Some(href) if !head.iter().any(|h| h.contains("rel=\"canonical\"")) => format!("<link rel=\"canonical\" href=\"{}\">\n", escape(&whole(href))),
+        _ => String::new(),
+    };
+    let translations: String = lang
+        .translations()
         .into_iter()
-        .map(|(tag, href)| format!("<link rel=\"alternate\" hreflang=\"{}\" href=\"{}{}\">\n", escape(tag), escape(&shell.origin), escape(href)))
-        .collect()
+        .map(|(tag, href)| format!("<link rel=\"alternate\" hreflang=\"{}\" href=\"{}\">\n", escape(tag), escape(&whole(href))))
+        .collect();
+    canonical + translations.as_str()
 }
 
 /// One of the shell's own pages: a heading and a sentence.
@@ -1040,7 +1054,9 @@ async fn dispatch_app(shell: Arc<Shell>, who: Who, req: Request, htmx: bool) -> 
     let Some(app) = shell.state.app(app_id) else {
         return message(&shell, &who, &lang, StatusCode::NOT_FOUND, texts.not_found(), texts.no_app_here());
     };
-    let lang = asked.page(&shell.languages, &app.manifest.app.languages);
+    // The home app's own root is the site's home, one page at one address.
+    let home = rest.is_empty() && shell.state.home().is_some_and(|h| h.manifest.app.id == *app_id);
+    let lang = if home { asked.at_path("/") } else { asked.clone() }.page(&shell.languages, &app.manifest.app.languages);
     let texts = lang.texts();
     if shell.state.is_off(app_id) {
         return turned_off(&shell, &who, &lang, &app);
@@ -1073,7 +1089,8 @@ async fn dispatch_app(shell: Arc<Shell>, who: Who, req: Request, htmx: bool) -> 
 fn back_to(shell: &Shell, req: &Request, asked: &Asked, htmx: bool) -> Option<String> {
     let page = |name: HeaderName| {
         let url = req.headers().get(name)?.to_str().ok()?;
-        url.strip_prefix(shell.origin.as_str()).filter(|p| runtime::is_local(p)).map(str::to_string)
+        let origin = asked.origin.as_deref().unwrap_or(shell.origin.as_str());
+        url.strip_prefix(origin).filter(|p| runtime::is_local(p)).map(str::to_string)
     };
     if htmx {
         page(HeaderName::from_static("hx-current-url"))
@@ -1336,7 +1353,8 @@ async fn kit_page(
         page: Some(crate::kit::Page {
             method: req.method.to_string(),
             path: below.to_string(),
-            url: format!("{}/{name}", shell.origin),
+            url: format!("{}/{name}", lang.origin.as_deref().unwrap_or(&shell.origin)),
+            origin: lang.origin.clone().unwrap_or_else(|| shell.origin.clone()),
             lang: lang.tag.clone(),
             prefix: lang.prefix.clone(),
         }),
@@ -1620,6 +1638,82 @@ mod tests {
         assert_eq!((status, lang.as_deref()), (StatusCode::NOT_FOUND, Some("en")));
         assert!(html.contains("Not found") && html.contains(r#"<html lang="en">"#), "{html}");
         assert_eq!(get("/en/").await.0, StatusCode::OK, "the home page in English");
+
+        // Each page names its one address, in the language it is in.
+        assert!(get("/both").await.2.contains(r#"<link rel="canonical" href="http://localhost/both">"#));
+        assert!(get("/en/both").await.2.contains(r#"<link rel="canonical" href="http://localhost/en/both">"#));
+        assert!(get("/en/plain").await.2.contains(r#"<link rel="canonical" href="http://localhost/plain">"#), "the German page");
+    }
+
+    /// A language at an origin of its own is the only one there, without
+    /// a prefix; its prefix on the site's origin leads there, and every
+    /// page names its one address and the others as whole URLs.
+    #[tokio::test]
+    async fn a_language_at_an_origin_of_its_own_is_there_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let parts = crate::testing::parts(dir.path().to_path_buf(), Default::default());
+        let shell = Shell::new(crate::shell::Parts {
+            origin: "https://acme.de".into(),
+            languages: vec!["de".into(), "en".into()],
+            language_origins: vec![("en".into(), "https://acme.com".into())],
+            ..parts
+        })
+        .unwrap();
+        let bilingual = crate::bundle::Bundle {
+            manifest: "[app]\nid = 'both'\nname = 'Both'\nversion = '1'\nowner = 'Tests'\ngroup = 'Tests'\nlanguages = ['de', 'en']\n".into(),
+            wasm: include_bytes!("testing-language.wat").to_vec(),
+            icon: None,
+            deps: None,
+            kit: None,
+        };
+        crate::deploy::deploy(&shell, &bilingual.pack().unwrap(), Actor::Cli).await.unwrap();
+        crate::deploy::deploy(&shell, &crate::testing::app_bundle("plain", "").pack().unwrap(), Actor::Cli).await.unwrap();
+        let site = router(shell.clone());
+        let get = |host: &'static str, uri: &'static str| {
+            let site = site.clone();
+            async move {
+                let req = Request::builder().uri(uri).header(header::HOST, host).body(Body::empty()).unwrap();
+                let resp = site.oneshot(req).await.unwrap();
+                let location = resp.headers().get(header::LOCATION).map(|v| v.to_str().unwrap().to_string());
+                (resp.status(), location, String::from_utf8(to_bytes(resp.into_body(), 1 << 20).await.unwrap().to_vec()).unwrap())
+            }
+        };
+        let hreflang = r#"<link rel="alternate" hreflang="de" href="https://acme.de/both">
+<link rel="alternate" hreflang="en" href="https://acme.com/both">"#;
+
+        let (status, _, html) = get("acme.com", "/both").await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+        assert!(html.contains(r#"<html lang="en">"#) && html.contains("<main>en</main>"), "{html}");
+        assert!(html.contains(r#"<link rel="canonical" href="https://acme.com/both">"#) && html.contains(hreflang), "{html}");
+        assert!(html.contains(r#"<a href="/both" class="active">Hello</a>"#), "its links have no prefix: {html}");
+        assert!(html.contains("\nhttps://acme.com/both\n"), "the app sees whole URLs: {html}");
+
+        let (status, _, html) = get("acme.de", "/both").await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+        assert!(html.contains(r#"<html lang="de">"#) && html.contains("<main>de</main>"), "{html}");
+        assert!(html.contains(r#"<link rel="canonical" href="https://acme.de/both">"#) && html.contains(hreflang), "{html}");
+
+        for (host, uri, to) in [
+            ("acme.de", "/en/both?x=1", "https://acme.com/both?x=1"),
+            ("acme.de", "/en", "https://acme.com/"),
+            ("www.acme.de", "/en/both", "https://acme.com/both"),
+            ("www.acme.com", "/both?x=1", "https://acme.com/both?x=1"),
+            ("www.acme.de", "/both", "https://acme.de/both"),
+        ] {
+            let (status, location, _) = get(host, uri).await;
+            assert_eq!((status, location.as_deref()), (StatusCode::PERMANENT_REDIRECT, Some(to)), "{host}{uri}");
+        }
+        // There, /en is a path like any.
+        assert_eq!(get("acme.com", "/en/both").await.0, StatusCode::NOT_FOUND);
+
+        // An app in German alone, asked there: its one address is the
+        // German page's.
+        let (status, _, html) = get("acme.com", "/plain").await;
+        assert_eq!(status, StatusCode::OK, "{html}");
+        assert!(html.contains(r#"<html lang="de">"#) && !html.contains("hreflang"), "{html}");
+        assert!(html.contains(r#"<link rel="canonical" href="https://acme.de/plain">"#), "{html}");
+
+        assert_eq!(get("evil.example", "/both").await.0, StatusCode::MISDIRECTED_REQUEST);
     }
 
     #[tokio::test]

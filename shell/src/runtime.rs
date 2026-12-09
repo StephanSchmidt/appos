@@ -667,7 +667,8 @@ pub async fn call(
         page: Some(kit::Page {
             method: req.method.clone(),
             path: req.path.clone(),
-            url: format!("{}{}", req.origin, req.base),
+            url: format!("{}{}", language.origin.as_deref().unwrap_or(&req.origin), req.base),
+            origin: language.origin.clone().unwrap_or_else(|| req.origin.clone()),
             lang: language.tag.clone(),
             prefix: language.prefix.clone(),
         }),

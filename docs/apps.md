@@ -76,6 +76,16 @@ under its tag, `/en/events`, the first has no prefix. We decided:
   answers in its first, but its links keep the prefix, so the next page is
   in the asked one again. `language::alternates()` is the page in each of
   the site's languages, for a switch in the layout.
+- **Each page names its one address** (`rel=canonical`): in the language
+  it is in, without the query. The home app's own root is the site's home.
+- **A further language may have a domain of its own**
+  (`--language-origin en=https://acme.com`), for a site known by another
+  name in it. There it is the only language, without a prefix, and its
+  prefix on the site's origin answers 308 to it: still one address per
+  page and language. Alternates are then whole URLs. `request.origin`
+  stays the site's, where its API and kits are; sign-in and a kit's links
+  in mails use the origin the page was asked at, because cookies belong
+  to one host. Signing in on one origin doesn't sign in on the other.
 - **The contract grows, it doesn't change.** The language is an interface
   of its own, and labels in other languages a function of its own
   (`registry::add-label`, for the entry added last), not new fields of `request` or `link`: an app

@@ -104,6 +104,9 @@ pub struct Options {
     /// The site's languages, its own first: pages in a further one are
     /// under /<tag>/ (language.rs).
     pub languages: Vec<String>,
+    /// Further languages at origins of their own, without the prefix:
+    /// like ("en", "https://acme.com") (language.rs).
+    pub language_origins: Vec<(String, String)>,
 }
 
 /// A platform: the shell and its kits, what apps call besides the page
@@ -210,6 +213,7 @@ impl Options {
             no_auth: true,
             dev_sign_in: true,
             languages: vec!["en".into()],
+            language_origins: vec![],
         }
     }
 }
@@ -300,6 +304,8 @@ async fn serve_with(mut opts: Options, kits: kit::Kits, people: Option<Arc<dyn P
         None => (opts.addr.clone(), opts.addr.clone()),
     };
     let origin = opts.origin.clone().unwrap_or_else(|| format!("http://{site}"));
+    let mut language_origins = opts.language_origins.clone();
+    language::validate_origins(&opts.languages, &origin, &mut language_origins).map_err(|e| anyhow::anyhow!("--language-origin: {e}"))?;
     match (opts.no_auth, opts.dev_sign_in) {
         (true, true) => println!("no policy: anyone may do anything. Anonymous until you sign in, as a test user or anyone: {origin}/_auth/sign-in"),
         (true, false) => println!("--no-auth: no sign-in and no policy; anyone may do anything, on the admin screen and the platform API too"),
@@ -337,6 +343,7 @@ async fn serve_with(mut opts: Options, kits: kit::Kits, people: Option<Arc<dyn P
         auth,
         policy,
         languages: opts.languages.clone(),
+        language_origins,
     })?;
     access::watch(shell.clone());
     // The kits first, then the apps that use them.
@@ -547,6 +554,7 @@ mod check_auth_tests {
             no_auth,
             dev_sign_in: false,
             languages: vec!["en".into()],
+            language_origins: vec![],
         };
         assert!(check_auth(&opts(true, true, false), false).is_ok());
         assert!(check_auth(&opts(false, false, true), false).is_ok());
@@ -577,6 +585,7 @@ mod check_auth_tests {
             no_auth: false,
             dev_sign_in: false,
             languages: vec!["en".into()],
+            language_origins: vec![],
         };
         for ok in [opts("127.0.0.1:8080", None, None), opts("localhost:8080", Some("[::1]:9090"), Some("http://localhost:8080"))] {
             assert!(check_auth(&ok, false).is_ok());

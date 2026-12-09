@@ -73,7 +73,17 @@ fn no_sign_in(shell: &Shell, who: &Who, lang: &Language) -> Response {
     web::message(shell, who, lang, StatusCode::NOT_FOUND, texts.not_found(), texts.no_sign_in())
 }
 
+/// Where the sign-in happens: the listener's origin, or the language's own
+/// that the page was asked at, so the browser stays there.
+fn here(site: Site, asked: &Asked) -> Site {
+    match &asked.origin {
+        Some(origin) => Site(origin.as_str().into()),
+        None => site,
+    }
+}
+
 async fn start(State(shell): State<Arc<Shell>>, Extension(site): Extension<Site>, who: Who, asked: Asked, RawQuery(query): RawQuery) -> Response {
+    let site = here(site, &asked);
     let lang = asked.shell_page(&shell.languages);
     let Some(auth) = &shell.auth else { return no_sign_in(&shell, &who, &lang) };
     let cookies = auth.cookies.on(&site.0);
@@ -93,6 +103,7 @@ async fn start(State(shell): State<Arc<Shell>>, Extension(site): Extension<Site>
 }
 
 async fn form(State(shell): State<Arc<Shell>>, Extension(site): Extension<Site>, who: Who, asked: Asked, headers: HeaderMap, body: Bytes) -> Response {
+    let site = here(site, &asked);
     let lang = asked.shell_page(&shell.languages);
     let Some(auth) = &shell.auth else { return no_sign_in(&shell, &who, &lang) };
     let Some(pending) = auth.cookies.read::<Pending>(&headers, SIGN_IN) else { return start_over() };
@@ -114,6 +125,7 @@ async fn callback(
     headers: HeaderMap,
     RawQuery(query): RawQuery,
 ) -> Response {
+    let site = here(site, &asked);
     let lang = asked.shell_page(&shell.languages);
     let Some(auth) = &shell.auth else { return no_sign_in(&shell, &who, &lang) };
     let Some(pending) = auth.cookies.read::<Pending>(&headers, SIGN_IN) else { return start_over() };
@@ -137,7 +149,8 @@ async fn callback(
     respond(&shell, auth, &site, &who, &lang, &pending, step)
 }
 
-async fn sign_out(State(shell): State<Arc<Shell>>, Extension(site): Extension<Site>) -> Response {
+async fn sign_out(State(shell): State<Arc<Shell>>, Extension(site): Extension<Site>, asked: Asked) -> Response {
+    let site = here(site, &asked);
     let Some(auth) = &shell.auth else { return StatusCode::NOT_FOUND.into_response() };
     let mut resp = see_other(&auth.sign_out(&site.0).await);
     resp.headers_mut().append(header::SET_COOKIE, auth.cookies.on(&site.0).clear(SESSION));
